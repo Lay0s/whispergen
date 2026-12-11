@@ -5,10 +5,9 @@
 #include "Common.h"
 #include "ReadThroughGadgets.h"
 
-// From "HashValues.h"
-#ifndef CRC32B_NTDLLDLL
-#define CRC32B_NTDLLDLL  0x84C05E40          
-#endif // !CRC32B_NTDLLDLL
+#if !defined(_MSC_VER) && !defined(__forceinline)
+#define __forceinline                 inline
+#endif
 
 
 __forceinline USHORT GetSyscallOpcode(void)
@@ -39,7 +38,7 @@ __forceinline DWORD GetSyscallStubOpcode(void)
 //
 BOOL InitializeIndirectSyscall(IN DWORD64 dwSyscallNameHash, OUT PNT_SYSCALL pInitializedSyscall)
 {
-    static HMODULE  hNtdllModule        = NULL;
+    static HMODULE  hModule        = NULL;
     PBYTE           pSyscallAddress     = NULL,
                     pNeighborStub       = NULL;     
     USHORT          usSyscallOpcode     = GetSyscallOpcode();
@@ -48,18 +47,18 @@ BOOL InitializeIndirectSyscall(IN DWORD64 dwSyscallNameHash, OUT PNT_SYSCALL pIn
 
     if (!dwSyscallNameHash || !pInitializedSyscall) return FALSE;
 
-    if (!hNtdllModule)
+    if (!hModule)
     {
-        if (!(hNtdllModule = GetModuleHandleH(CRC32B_NTDLLDLL)))
+        if (!(hModule = GetModuleHandleH(WLH_NTDLLDLL)))
         {
             DBG("[!] GetModuleHandleH Failed To Resolve NTDLL");
             return FALSE;
         }
     }
 
-    if (!(pSyscallAddress = (PBYTE)GetProcAddressH(hNtdllModule, dwSyscallNameHash)))
+    if (!(pSyscallAddress = (PBYTE)GetProcAddressH(hModule, dwSyscallNameHash)))
     {
-        DBG("[!] GetProcAddressH Failed To Resolve: 0x%016I64X", dwSyscallNameHash);
+        DBG("[!] GetProcAddressH Failed To Resolve: 0x%016llX", dwSyscallNameHash);
         return FALSE;
     }
 

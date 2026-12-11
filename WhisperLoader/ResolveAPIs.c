@@ -1273,14 +1273,14 @@ FARPROC GetProcAddressH(IN HMODULE hModule, IN UINT32 uFunctionNameHash)
 
         if ((PBYTE)&pForwardFuncName[dwDotIdx] >= ((PBYTE)pExportDir + dwExportSize) || (CHAR)READ_WORD_RAW(&pForwardFuncName[dwDotIdx]) != '.')
         {
-            printf("[!] Invalid Forwarded Function Format: %s\n", pForwardFuncName);
+            DBG("[!] Invalid Forwarded Function Format: %s", pForwardFuncName);
             return NULL;
         }
 
         // Validate DLL Name Length Will Fit (Name + ".dll" + Null = dwDotIdx + 5)
         if (dwDotIdx == 0 || dwDotIdx >= MAX_PATH - 5)
         {
-            printf("[!] Forwarded Module Name Too Long Or Empty: %s\n", pForwardFuncName);
+            DBG("[!] Forwarded Module Name Too Long Or Empty: %s", pForwardFuncName);
             return NULL;
         }
 
@@ -1315,7 +1315,7 @@ FARPROC GetProcAddressH(IN HMODULE hModule, IN UINT32 uFunctionNameHash)
 
                 if (!ResolveApiSet(wszLibName, pwszParent, wszLibName, MAX_PATH))
                 {
-                    printf("[!] Failed To Resolve ApiSet: %ws\n", wszLibName);
+                    DBG("[!] Failed To Resolve ApiSet: %ls", wszLibName);
                     return NULL;
                 }
             }
@@ -1333,18 +1333,15 @@ FARPROC GetProcAddressH(IN HMODULE hModule, IN UINT32 uFunctionNameHash)
 
         if (!szFuncName[0])
         {
-            printf("[!] Empty Forwarded Function Name Or Ordinal\n");
+            DBG("[!] Empty Forwarded Function Name Or Ordinal");
             return NULL;
         }
 
-        // Get Forwarded Module Base Address (Load It If Not Already Loaded)
+        // Get Forwarded Module Base Address (it must already be loaded: no LoadLibrary, no new image)
         if (!(hForwardMod = GetModuleHandleH(HASH_STRING_W_CI(wszLibName))))
         {
-            if (!(hForwardMod = LoadLibraryW(wszLibName)))
-            {
-                printf("[!] LoadLibraryW Failed Loading %ws With Error: %ld\n", wszLibName, GetLastError());
-                return NULL;
-            }
+            DBG("[!] Forwarded Module Not Loaded: %ls", wszLibName);
+            return NULL;
         }
 
         // Check If It's An Ordinal Forward (#123)
@@ -1354,7 +1351,7 @@ FARPROC GetProcAddressH(IN HMODULE hModule, IN UINT32 uFunctionNameHash)
 
             if (!szFuncName[1])
             {
-                printf("[!] Empty Forwarded Ordinal\n");
+                DBG("[!] Empty Forwarded Ordinal");
                 return NULL;
             }
 
@@ -1367,13 +1364,13 @@ FARPROC GetProcAddressH(IN HMODULE hModule, IN UINT32 uFunctionNameHash)
 
                     if (dwOrdinal > 0xFFFF)
                     {
-                        printf("[!] Forwarded Ordinal Out Of Range: %s\n", szFuncName);
+                        DBG("[!] Forwarded Ordinal Out Of Range: %s", szFuncName);
                         return NULL;
                     }
                 }
                 else
                 {
-                    printf("[!] Invalid Forwarded Ordinal: %s\n", szFuncName);
+                    DBG("[!] Invalid Forwarded Ordinal: %s", szFuncName);
                     return NULL;
                 }
             }

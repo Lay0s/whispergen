@@ -5,7 +5,7 @@
 #ifndef INDIRECT_SYSCALLING_H
 #define INDIRECT_SYSCALLING_H
 
-#include <Windows.h>
+#include <windows.h>
 
 typedef struct _NT_SYSCALL
 {

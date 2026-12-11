@@ -116,6 +116,7 @@
       <IntrinsicFunctions>true</IntrinsicFunctions>
       <SDLCheck>true</SDLCheck>
       <PreprocessorDefinitions>NDEBUG;_CONSOLE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <RuntimeLibrary>MultiThreaded</RuntimeLibrary>
       <ConformanceMode>true</ConformanceMode>
     </ClCompile>
     <Link>
@@ -131,6 +132,9 @@
     <ClCompile Include="Main.c" />
     <ClCompile Include="ReadThroughGadgets.c" />
     <ClCompile Include="ResolveAPIs.c" />
+    <ClCompile Include="WlCrypto.c" />
+    <ClCompile Include="WlRules.c" />
+    <ClCompile Include="Generated.c" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="Common.h" />
@@ -140,6 +144,9 @@
     <ClInclude Include="ResolveAPIs.h" />
     <ClInclude Include="InternalStructures.h" />
     <ClInclude Include="Structures.h" />
+    <ClInclude Include="WlCrypto.h" />
+    <ClInclude Include="WlRules.h" />
+    <ClInclude Include="Generated.h" />
   </ItemGroup>
   <ItemGroup>
     <MASM Include="InitializeSyscalls.asm">

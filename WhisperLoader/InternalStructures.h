@@ -9,7 +9,7 @@
 #ifndef INTERNAL_STRUCTURES_H
 #define INTERNAL_STRUCTURES_H
 
-#include <Windows.h>   
+#include <windows.h>   
 #include <stddef.h>    
 #include <assert.h>    
 

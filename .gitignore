@@ -11,6 +11,8 @@ x86/
 *.userosscache
 *.sln.docstates
 .vs/
+dist/
+__pycache__/
 
 
 *.pdb
@@ -28,3 +30,9 @@ x86/
 *.pch
 *.ipch
 *.vcxproj.FileListAbsolute.txt
+# whispergen: cross-build output and generated project copies
+__pycache__/
+build/
+dist/
+/WhisperLoader.exe
+/WhisperLoader.dll

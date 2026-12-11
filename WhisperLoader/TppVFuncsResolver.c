@@ -75,6 +75,7 @@ DWORD GetTppIopCleanupGroupMemberVFuncsRva(IN HMODULE hNtdllModule)
     DWORD               dwTppIoRva          = 0x00;
     NTSTATUS            ntStatus            = STATUS_SUCCESS;
     WCHAR               wzPipeName[32]      = { 0 };
+    PWSTR               pwszPipe            = NULL;
     UNICODE_STRING      usPipeName          = { 0 };
     OBJECT_ATTRIBUTES   ObjectAttr          = { 0 };
     IO_STATUS_BLOCK     IoStatusBlock       = { 0 };
@@ -91,9 +92,13 @@ DWORD GetTppIopCleanupGroupMemberVFuncsRva(IN HMODULE hNtdllModule)
         return 0;
     }
 
-    wsprintfW(wzPipeName, L"\\??\\pipe\\%08X%08X", uRand1, uRand2);
+    memcpy(wzPipeName, L"\\??\\pipe\\", 9 * sizeof(WCHAR));     // 9 WCHARs: the prefix without its terminator
+    pwszPipe = wzPipeName + 9;
+    WlHexAppendU32((uint16_t **)&pwszPipe, uRand1);
+    WlHexAppendU32((uint16_t **)&pwszPipe, uRand2);
+    *pwszPipe = L'\0';
 
-    g_WinAPIs.pRtlInitUnicodeString(&usPipeName, wzPipeName);
+    WlInitUnicodeString(&usPipeName, wzPipeName);
 
     InitializeObjectAttributes(&ObjectAttr, &usPipeName, OBJ_CASE_INSENSITIVE, NULL, NULL);
     liTimeout.QuadPart = -500000;       // 50 ms
@@ -117,14 +122,14 @@ DWORD GetTppIopCleanupGroupMemberVFuncsRva(IN HMODULE hNtdllModule)
 
     if (!NT_SUCCESS(ntStatus) || !hPipe)
     {
-        DBG("[!] NtCreateNamedPipeFile Failed With Error: 0x%0.8X", ntStatus);
+        DBG("[!] NtCreateNamedPipeFile Failed With Error: 0x%.8X", (UINT)(ntStatus));
         goto _END_OF_FUNC;
     }
 
     ntStatus = g_WinAPIs.pTpAllocIoCompletion(&pTpIo, hPipe, StubIoCompletion, NULL, NULL);
     if (!NT_SUCCESS(ntStatus) || !pTpIo)
     {
-        DBG("[!] TpAllocIoCompletion Failed With Error: 0x%0.8X", ntStatus);
+        DBG("[!] TpAllocIoCompletion Failed With Error: 0x%.8X", (UINT)(ntStatus));
         goto _END_OF_FUNC;
     }
 
@@ -139,7 +144,7 @@ DWORD GetTppIopCleanupGroupMemberVFuncsRva(IN HMODULE hNtdllModule)
 
 _END_OF_FUNC:
     
-    RtlSecureZeroMemory(wzPipeName, sizeof(wzPipeName));
+    WlSecureZero(wzPipeName, sizeof(wzPipeName));
 
     if (pTpIo) g_WinAPIs.pTpReleaseIoCompletion(pTpIo);
 
@@ -172,14 +177,14 @@ DWORD GetTppAlpcpCleanupGroupMemberVFuncsRva(IN HMODULE hNtdllModule)
 
     if (!NT_SUCCESS(ntStatus) || !hPort)
     {
-        DBG("[!] NtAlpcCreatePort Failed With Error: 0x%0.8X", ntStatus);
+        DBG("[!] NtAlpcCreatePort Failed With Error: 0x%.8X", (UINT)(ntStatus));
         goto _END_OF_FUNC;
     }
 
     ntStatus = g_WinAPIs.pTpAllocAlpcCompletion(&pTpAlpc, hPort, StubAlpcCompletion, NULL, NULL);
     if (!NT_SUCCESS(ntStatus) || !pTpAlpc)
     {
-        DBG("[!] TpAllocAlpcCompletion Failed With Error: 0x%0.8X", ntStatus);
+        DBG("[!] TpAllocAlpcCompletion Failed With Error: 0x%.8X", (UINT)(ntStatus));
         goto _END_OF_FUNC;
     }
 
@@ -225,14 +230,14 @@ DWORD GetTppJobpCleanupGroupMemberVFuncsRva(IN HMODULE hNtdllModule)
 
     if (!NT_SUCCESS(ntStatus) || !hJob)
     {
-        DBG("[!] NtCreateJobObject Failed With Error: 0x%0.8X", ntStatus);
+        DBG("[!] NtCreateJobObject Failed With Error: 0x%.8X", (UINT)(ntStatus));
         goto _END_OF_FUNC;
     }
 
     ntStatus = g_WinAPIs.pTpAllocJobNotification(&pTpJob, hJob, StubJobNotification, NULL, NULL);
     if (!NT_SUCCESS(ntStatus) || !pTpJob)
     {
-        DBG("[!] TpAllocJobNotification Failed With Error: 0x%0.8X", ntStatus);
+        DBG("[!] TpAllocJobNotification Failed With Error: 0x%.8X", (UINT)(ntStatus));
         goto _END_OF_FUNC;
     }
 

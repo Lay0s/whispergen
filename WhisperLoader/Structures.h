@@ -6,7 +6,7 @@
 #ifndef STRUCTURES_H
 #define STRUCTURES_H
 
-#include <Windows.h>
+#include <windows.h>
 
 #ifndef STATUS_SUCCESS
 #define STATUS_SUCCESS                   ((NTSTATUS)0x00000000L)
@@ -414,6 +414,18 @@ typedef struct _PEB
     ULONG NtGlobalFlag2;
     ULONGLONG ExtendedFeatureDisableMask; // since WIN11
 } PEB, * PPEB;
+#ifdef _WIN64
+// Pinned to the x64 PEB. The layout is field-for-field the one in System Informer's phnt (ntpebteb.h):
+// TlsBitmapBits holds 64 bits for the 64 static TLS slots, so it is [2] ULONGs. A larger element count shifts
+// every later member (OSBuildNumber, SessionId, the SpareUlongs scratch slot) by 0xF8.
+C_ASSERT(FIELD_OFFSET(PEB, Ldr) == 0x18);
+C_ASSERT(FIELD_OFFSET(PEB, ProcessParameters) == 0x20);
+C_ASSERT(FIELD_OFFSET(PEB, ProcessHeap) == 0x30);
+C_ASSERT(FIELD_OFFSET(PEB, LoaderLock) == 0x110);
+C_ASSERT(FIELD_OFFSET(PEB, OSBuildNumber) == 0x120);
+C_ASSERT(FIELD_OFFSET(PEB, SessionId) == 0x2C0);
+C_ASSERT(FIELD_OFFSET(PEB, SpareUlongs) == 0x344);
+#endif
 
 
 typedef struct _CURDIR
@@ -2337,8 +2349,8 @@ typedef struct _IO_STATUS_BLOCK
 #define NtCurrentProcess()          ((HANDLE)(LONG_PTR)-1)
 #define NtCurrentThread()           ((HANDLE)(LONG_PTR)-2)
 
-#define NtCurrentProcessId()        (NtCurrentTeb()->ClientId.UniqueProcess)
-#define NtCurrentThreadId()         (NtCurrentTeb()->ClientId.UniqueThread)
+#define NtCurrentProcessId()        ((DWORD)(ULONG_PTR)(NtCurrentTeb()->ClientId.UniqueProcess))
+#define NtCurrentThreadId()         ((DWORD)(ULONG_PTR)(NtCurrentTeb()->ClientId.UniqueThread))
 
 
 #endif // !STRUCTURES_H

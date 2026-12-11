@@ -5,7 +5,7 @@
 #ifndef READ_THROUGH_GADGETS_H
 #define READ_THROUGH_GADGETS_H
 
-#include <Windows.h>
+#include <windows.h>
 
 // Located in ReadThroughGadgets.asm
 extern VOID SetGadget(IN ULONG_PTR uQwordGadget, IN ULONG_PTR uDwordGadget, IN ULONG_PTR uWordGadget);
@@ -29,7 +29,7 @@ extern ULONG_PTR ReadWordViaGadget(IN ULONG_PTR uPointer);
 extern "C" {
 #endif
 
-	BOOL InitializeUnguardGadget(IN HMODULE hModule, IN OPTIONAL DWORD dwBufferSizeToScan);
+BOOL InitializeUnguardGadget(IN HMODULE hModule);
 
 #ifdef __cplusplus
 }

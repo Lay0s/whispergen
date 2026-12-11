@@ -1,285 +1,174 @@
-# WhisperLoader
+# whispergen
 
-A stealthy 3-process Windows loader that smuggles a payload into a running 64-bit process via **Thread Name-Calling (TNC)** and executes it by hijacking an existing thread pool object's embedded **`TP_DIRECT.Callback`** field. When the target already exposes a reusable `PAGE_EXECUTE_READWRITE` region, the loader reuses it and skips both `NtAllocateVirtualMemory` and `NtProtectVirtualMemory` on the target entirely.
+`whispergen` is a build generator for [WhisperLoader](https://github.com/Maldev-Academy/WhisperLoader), a Windows x64 loader by Maldev Academy.
 
+You pick options on the command line. The tool writes a complete, buildable loader project - a DLL or an EXE - with those choices already built in, so each build can be made to look and behave differently.
 
-### Quick Links
+**This repository contains no shellcode.** A build made without `--shellcode` embeds a one-byte `ret` placeholder that does nothing. To embed your own, pass the file with `--shellcode`.
 
-[Maldev Academy Home](https://maldevacademy.com?ref=gh)
+For authorised security testing and research only.
 
-[Maldev Database](https://search.maldevacademy.com?ref=gh)
+## Quick start
 
-[Malware Development Course Syllabus](https://maldevacademy.com/maldev-course/syllabus?ref=gh)
-
-[Offensive Phishing Operations Course Syllabus](https://maldevacademy.com/phishing-course/syllabus?ref=gh)
-
-[Ransomware Internals, Simulation and Detection Course Syllabus](https://maldevacademy.com/ransomware-course/syllabus?ref=gh)
-
-<br>
-
-## What Does It Do
-
-Injects an x64 `cmd.exe` shellcode into a running 64-bit process and dispatches it through the target's own Win32 thread pool worker, without:
-
-- `NtWriteVirtualMemory` / `WriteProcessMemory` on the payload
-- `NtSetContextThread` / `SetThreadContext` on the target thread
-- `NtSuspendThread` / `NtResumeThread`
-- `NtCreateThreadEx` / `CreateRemoteThread`
-- `PROCESS_VM_WRITE` access on the target process handle
-
-When the target already contains a reusable `PAGE_EXECUTE_READWRITE` region large enough to hold the payload, the loader additionally skips:
-
-- `NtAllocateVirtualMemory` 
-- `NtProtectVirtualMemory` 
-
-The hijacked pool worker runs the payload, the per-run restore stub puts the original `TP_DIRECT.Callback` back in place, and the worker returns cleanly to `ntdll!NtWaitForWorkViaWorkerFactory`. The target process is left in a stable state.
-
-<br>
-
-
-## Composition and Credit
-
-WhisperLoader is a fusion of two earlier MalDev Academy projects, with an added RWX region-reuse path:
-
-- **[WhisperHijack](https://github.com/Maldev-Academy/WhisperHijack)** - supplies the Thread Name-Calling delivery primitive and the granularity-based target allocation path.
-- **[TpDirectCallbackHijack](https://github.com/Maldev-Academy/TpDirectCallbackHijack)** - supplies the `TP_DIRECT.Callback` hijack execution primitive, the pool-object walker (`TP_IO` / `TP_ALPC` / `TP_JOB`), the per-run restore stub, and the internal structure layouts.
-
-The underlying techniques credit their original researchers:
-
-- **Thread Name-Calling (TNC)** - introduced by **hasherezade** (Check Point Research, July 2024). https://research.checkpoint.com/2024/thread-name-calling-using-thread-name-for-offense/
-- **Pool Party / `TP_DIRECT.Callback` dispatch primitive** - introduced by **Alon Leviev** (SafeBreach Labs, Black Hat EU 2023). https://www.safebreach.com/blog/process-injection-using-windows-thread-pools/
-
-All credit for the original research belongs to those authors. See the companion READMEs for a deeper walk-through of each primitive in isolation.
-
-<br>
-
-## Architecture
-
-The loader runs across three cooperating processes to break up the behavioral signature and keep each process's touch on the target minimal:
-
-### 1. Grandparent ([`GrandparentMain`](https://github.com/Maldev-Academy/WhisperLoader/blob/main/WhisperLoader/Main.c#L1929))
-
-Launches with no arguments. Does **all** target discovery:
-
-1. `NtQuerySystemInformation(SystemProcessInformation)` + `SystemExtendedHandleInformation` to enumerate processes, threads, and duplicatable handles.
-2. For each candidate process: steals a `TpWorkerFactory` handle, resolves the `_TP_POOL` VA via `NtQueryInformationWorkerFactory(WorkerFactoryBasicInformation)`, walks `TP_POOL.PoolObjectList` looking for a reachable `TP_IO` / `TP_ALPC` / `TP_JOB`, steals an `IoCompletion` handle, confirms at least one `WrQueue` thread is a genuine TPP worker (`ntdll!TppWorkerThread` as its `Win32StartAddress`), and finally scans the target's VA for a reusable `PAGE_EXECUTE_READWRITE` region of at least the wrapped-payload size.
-
-3. Spawns the Writer via `NtCreateUserProcess` with `MITIGATION_POLICY_HARDENED` (if [`SPAWN_HARDENED_CHILDREN`](https://github.com/Maldev-Academy/WhisperLoader/blob/main/WhisperLoader/Main.c#L14) is enabled) and `PS_ATTRIBUTE_HANDLE_LIST` carrying the three stolen handles (`hProcess`, `hThread`, `hIoCompletion`, all with `OBJ_INHERIT`).
-
-The chosen target is handed to the Writer as a 13-slot argv payload: PIDs, inherited handle values, `&TP_DIRECT`, `&TP_DIRECT.Callback`, the original Callback value, matched object kind, the RWX-reuse flag, and the reused RWX base (if any).
-
-### 2. Writer ([`WriterChildMain`](https://github.com/Maldev-Academy/WhisperLoader/blob/main/WhisperLoader/Main.c#L2008))
-
-Repopulates `g_tpInjectTarget` from argv, and then:
-
-1. Composes the wrapped payload in local memory: `[restore stub (0x23 bytes with embedded data slot)] [polymorphic x64 cmd.exe shellcode] [8-byte Callback-patch pointer]`.
-2. Patches both of the restore stub's data slots: the original `TP_DIRECT.Callback` value (at stub `+0x00`) and the absolute address of `&TP_DIRECT.Callback` (as the `imm64` of `mov rcx, imm64` at stub `+0x16`).
-3. Either reuses the RWX region Grandparent found, or allocates a fresh granularity-sized region as `PAGE_READWRITE` via [`AllocateVirtualMemory`](https://github.com/Maldev-Academy/WhisperLoader/blob/main/WhisperLoader/Main.c#L1145) & [`FindSuitableAddress`](https://github.com/Maldev-Academy/WhisperLoader/blob/main/WhisperLoader/Main.c#L1063).
-4. Plants the Callback-patch pointer (= `pAllocatedAddress + RESTORE_STUB_ENTRY_OFFSET` = stub `+0x08`) at the tail of the local wrapped buffer, so the Flipper never needs it in its own address space.
-5. Delivers the full wrapped payload into the target via **Thread Name-Calling** ([`WriteMemoryViaThreadNameApc`](https://github.com/Maldev-Academy/WhisperLoader/blob/main/WhisperLoader/Main.c#L1371)).
-6. Spawns the Flipper with the same three handles re-inherited one level deeper, and the chosen RWX mode in its argv.
-
-### 3. Flipper ([`FlipperChildMain`](https://github.com/Maldev-Academy/WhisperLoader/blob/main/WhisperLoader/Main.c#L2136))
- 
-Repopulates `g_tpInjectTarget` from argv and performs the hijack ([`HijackTpDirectCallback`](https://github.com/Maldev-Academy/WhisperLoader/blob/main/WhisperLoader/Main.c#L1780)):
-
-1. Queues an in-target `RtlMoveMemory` APC that copies the 8-byte Callback-patch pointer from the tail of the payload region into `g_tpInjectTarget.pTpDirectCallbackVA`. The Flipper never fetches the pointer value into its own memory.
-2. If the Writer allocated fresh, flips the region from `PAGE_READWRITE` to `PAGE_EXECUTE_READWRITE` via `NtProtectVirtualMemory`. **Skipped on the RWX-reuse path**, since the region is already executable.
-3. `NtAlertThread` to drain the patch APC through the target's alertable wait.
-4. `NtSetIoCompletion` fires one completion packet on the stolen `IoCompletion` handle with `KeyContext = &TP_DIRECT`.
-
-The pool worker dequeues the packet, reads `TP_DIRECT.Callback` (now = restore stub entry), and calls it with `RCX = &TP_DIRECT`. The restore stub puts the original Callback value back in place and falls through into the user payload. The payload's final `ret` lands back in `ntdll!TppWorkerThread`'s dispatch loop, and the worker re-enters its wait.
-
-<br>
-
-
-## RWX Region Reuse
-
-### What it is
-
-The default behavior of a cross-process shellcode loader is: allocate a region in the target with `NtAllocateVirtualMemory`, write the payload, then flip the region to RWX with `NtProtectVirtualMemory`. Those two calls are among the loudest primitives in a shellcode loader's behavioral trace, and the `NtProtectVirtualMemory(PAGE_EXECUTE_READWRITE)` flip in particular is a routine EDR trigger.
-
-Many real target processes already contain `PAGE_EXECUTE_READWRITE` regions in their user-mode address space. These regions typically come from:
-
-- JIT compilers (`.NET`, `V8`, `JVM`, `Lua`, `Flash`, `IE's Chakra`, etc.)
-- Managed runtimes that generate stubs at load time
-- Game engines, scripting hosts, interactive loaders
-
-The RWX region scanner ([`FindRwxRegionInTarget`](https://github.com/Maldev-Academy/WhisperLoader/blob/main/WhisperLoader/Main.c#L350)) walks the target's user-mode VA via `NtQueryVirtualMemory(MemoryBasicInformation)` and returns the first region that satisfies our [search logic](https://github.com/Maldev-Academy/WhisperLoader/blob/main/WhisperLoader/Main.c#L377).
-
-
-If any candidate process satisfies this *in addition to* every other target-discovery gate, that process wins the scan immediately and the loader takes the reuse path. Writer skips `NtAllocateVirtualMemory` and uses the found base directly as its destination. Flipper skips `NtProtectVirtualMemory` since the region is already executable.
-
-### Fallback behavior
-
-If no process passes both the discovery gates and the RWX scan, the scanner falls back to the first candidate that passed the discovery gates alone. That candidate is stashed as the loader walks the rest of the process list looking for an RWX winner; if the walk finishes without one, the fallback is promoted and Writer takes the classic allocate-then-flip path.
-
-<br>
-
-
-## Target discovery
-
-[`FindTpInjectTargetProcess`](https://github.com/Maldev-Academy/WhisperLoader/blob/main/WhisperLoader/Main.c) walks every process in the system and accepts the first candidate that satisfies all of the following gates in order:
-
-| Gate | Requirement                                                                                                                                                             | Why                                                                                            |
-|------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------|------------------------------------------------------------------------------------------------|
-| (a)  | 64 bit (not WoW64), via [`NtQueryInformationProcess(ProcessWow64Information)`](https://ntdoc.m417z.com/ntqueryinformationprocess) | Payload and offsets are x64 only.                                                              |
-| (b)  | Has at least one thread in `ThreadState=Waiting` / `WaitReason=WrQueue`                                                                                                 | Cheap proxy for "this process has a worker parked on a KQUEUE that can dispatch our packet."   |
-| (c)  | Openable with `PROCESS_VM_OPERATION \| PROCESS_VM_READ \| PROCESS_QUERY_INFORMATION \| PROCESS_DUP_HANDLE` via [`NtOpenProcess`](https://ntdoc.m417z.com/ntopenprocess) | **Note the absence of `PROCESS_VM_WRITE`.**                                                    |
-| (d)  | Exposes a duplicatable `TpWorkerFactory` handle                                                                                                                         | Required to resolve the target's `_TP_POOL` base through [`NtQueryInformationWorkerFactory`](https://ntdoc.m417z.com/ntqueryinformationworkerfactory). |
-| (e)  | `TP_POOL.PoolObjectList` contains at least one `TP_IO` / `TP_ALPC` / `TP_JOB`                                                                                           | Needed structure to hijack.                                                                    |
-| (f)  | Exposes a duplicatable `IoCompletion` handle                                                                                                                            | Needed to fire the dispatch packet via `NtSetIoCompletion`.                                    |
-| (g)  | At least one `WrQueue` thread whose `Win32StartAddress == factory.StartRoutine` (`ntdll!TppWorkerThread`)                                                                | Filters out `.NET PortableThreadPool.IOCompletionPoller` and other non-TPP `WrQueue` dwellers, whose kernel wait is not alertable. |
-| (h)  | *(optional)* Exposes a reusable `PAGE_EXECUTE_READWRITE` region of at least the wrapped-payload size                                                                    | Wins the scan immediately when `REUSE_RWX_REGIONS == TRUE`; otherwise the first process to pass (a)-(g) is stashed as fallback.     |
-
-The TPP-worker filter (gate g) is important: `WaitReason=WrQueue` matches any thread blocked on a `KQUEUE`, including `.NET PortableThreadPool.IOCompletionPoller` threads whose kernel wait (`NtRemoveIoCompletionEx(Alertable=FALSE)`) is non-alertable and will never drain our APCs. The filter uses `NtQueryInformationThread(ThreadQuerySetWin32StartAddress)` to distinguish a real TPP worker from a managed poller.
-
-<br>
-
-
-## The Restore Stub
-
-The restore stub ([`g_RestoreStubTemplate`](https://github.com/Maldev-Academy/WhisperLoader/blob/main/WhisperLoader/Main.c#L1720), 0x23 bytes) is register-agnostic by design - the TPP dispatcher calls it with different ABIs depending on the object kind, so the stub reads only from fixed PE-relative data slots inside its own payload:
-
-```
-[+0x00..+0x07] Data slot: original TP_DIRECT.Callback value   (patched by EmitRestoreStub)
-[+0x08]        push rax
-[+0x09]        push rcx
-[+0x0A]        lea  rax, [rip - 0x11]        ; rax = &data_slot
-[+0x11]        mov  rax, [rax]                ; rax = original Callback value
-[+0x14]        mov  rcx, imm64                ; rcx = &TP_DIRECT.Callback   (patched by EmitRestoreStub)
-[+0x1E]        mov  [rcx], rax                ; *(&TP_DIRECT.Callback) = original
-[+0x21]        pop  rcx
-[+0x22]        pop  rax
-[+0x23]        (payload falls through here)
+```text
+python3 tools/whispergen.py --selftest                                   # 1. check the tool
+python3 tools/whispergen.py --shellcode payload.bin --out dist/build     # 2. generate a project (a DLL by default)
+make -C dist/build                                                       # 3. build it
+rundll32 dist/build/WhisperLoader.dll,Execute                            # 4. run it on Windows
 ```
 
-Both runtime-dependent slots (the original Callback value at `+0x00`, and the `&TP_DIRECT.Callback` `imm64` at `+0x16`) are patched in by [`EmitRestoreStub`](https://github.com/Maldev-Academy/WhisperLoader/blob/main/WhisperLoader/Main.c#L1748) in the Writer, before the buffer is delivered via TNC.
+On Windows, step 3 is:
 
-
-<br>
-
-
-## TppXp*VFuncs Resolution
-
-Previous versions of this primitive (see [TpDirectCallbackHijack](https://github.com/Maldev-Academy/TpDirectCallbackHijack)) relied on hardcoded ntdll RVAs regenerated per build via a standalone `NtdllRvaCheck` utility. WhisperLoader resolves them at runtime instead.
-
-[`TppVFuncsResolver.c`](https://github.com/Maldev-Academy/WhisperLoader/blob/main/WhisperLoader/TppVFuncsResolver.c) creates one disposable kernel object of each kind inside the loader itself (a named pipe for `TP_IO`, an unnamed ALPC port for `TP_ALPC`, an unnamed job for `TP_JOB`), wraps each in the matching `TP_*` pool object with a stub callback (never invoked), reads `CleanupGroupMember.VFuncs` out of each live struct, and subtracts the ntdll base to derive the RVA. The disposable objects and ports are released before the resolver returns.
-
-This logic removes the per-build hardcoded-RVA dependency entirely.
-
-WhisperLoader works on any Windows build whose `_TP_POOL` / `TPP_CLEANUP_GROUP_MEMBER` layout matches [InternalStructures.h](https://github.com/Maldev-Academy/WhisperLoader/blob/main/WhisperLoader/InternalStructures.h) without a probe-and-recompile step.
-
-<br>
-
-
-## Supporting Infrastructure
-
-- **Indirect syscalls** via `IndirectSyscalling.h` - all `Nt*` calls go through `INITIALIZE_SYSCALL` / `INVOKE_SYSCALL` macros.
-- **API hashing** via `ResolveAPIs.h` using **CRC-32B**. Both case-sensitive (`HashStringCrc32bA` / `HashStringCrc32bW` for API export names) and case-insensitive (`HashIStringCrc32bA` / `HashIStringCrc32bW` for module names) variants are provided. See [github.com/Maldev-Academy/ApiHashing](https://github.com/Maldev-Academy/ApiHashing).
-- **Hash regeneration** via the included [Crc32bHasher.py](https://github.com/Maldev-Academy/WhisperLoader/blob/main/WhisperLoader/Crc32bHasher.py):
-  ```
-  python Crc32bHasher.py NtOpenProcess NtClose RtlFillMemory      # case-sensitive (APIs)
-  python Crc32bHasher.py -i ntdll.dll kernel32.dll                # case-insensitive (modules)
-  ```
-  Output is ready to paste into `Common.h` as `CRC32B_*` defines.
-- **Unguard gadget** via `ReadThroughGadgets.h` to allow reading guarded memory for EAF-enabled targets.
-- **Granularity-based allocation** ([`FindSuitableAddress`](https://github.com/Maldev-Academy/WhisperLoader/blob/main/WhisperLoader/Main.c) + [`AllocateVirtualMemory`](https://github.com/Maldev-Academy/WhisperLoader/blob/main/WhisperLoader/Main.c)) that reserves a region at a predictable candidate base and commits individual pages; used only on the non-reuse path.
-- **Hardened child spawning** via `NtCreateUserProcess` with `MITIGATION_POLICY_HARDENED` and `PS_ATTRIBUTE_HANDLE_LIST` for cross-process handle inheritance across all three Grandparent -> Writer -> Flipper hops.
-- **Runtime `TppXp*VFuncs` resolution** via `TppVFuncsResolver.c` (see above), replacing per-build hardcoded RVAs.
-
-<br>
-
-
-## Shellcode
-
-The embedded payload is a polymorphic x64 `cmd.exe` generated by:
-
-```
-AlphabeticalPolyGen.exe --i x64CmdShellcode.bin --o x64CmdShellcode.bin.poly
+```text
+msbuild dist\build\WhisperLoader.sln /p:Configuration=Release /p:Platform=x64
 ```
 
-See [github.com/Maldev-Academy/AlphabeticalPolyShellGen](https://github.com/Maldev-Academy/AlphabeticalPolyShellGen). The original (non-poly) shellcode source lives in [WhisperHijack](https://github.com/Maldev-Academy/WhisperHijack/blob/main/WhisperHijack/Main.c#L1181).
+**Requirements**
 
-<br>
+- Python 3.9 or newer. The tool uses only the standard library.
+- To build on Linux: the mingw-w64 cross compiler and `make` (`sudo dnf install mingw64-gcc` on Fedora, `sudo apt install gcc-mingw-w64-x86-64` on Debian or Ubuntu).
+- To build on Windows: Visual Studio 2022 with the "Desktop development with C++" workload. The project uses toolset v143 and MASM.
+- To run: 64-bit Windows 10 or 11.
 
+**Two useful variations**
 
-## Behavioral Fingerprint
+- `--exe` builds a console program (`WhisperLoader.exe`) instead of the DLL. Start it directly.
+- `--debug` makes the loader log what it does: to `WhisperLoader.log` next to its own file, to a debugger such as DebugView, and to the console.
 
-Per injection (N = payload chunk count; P = pages in allocation):
+## What you get
 
-| Operation                                | Allocate path | **RWX-reuse path** | Where                      |
-|------------------------------------------|---------------|--------------------|----------------------------|
-| `NtWriteVirtualMemory` on target         | **0**         | **0**              | -                          |
-| `NtSetContextThread` on target thread    | **0**         | **0**              | -                          |
-| `NtSuspendThread` / `NtResumeThread`     | **0**         | **0**              | -                          |
-| `NtCreateThread*` on target              | **0**         | **0**              | -                          |
-| `NtQueueApcThread` on target thread      | 4N + 1        | 4N + 1             | TNC per chunk + 1 for the Callback patch |
-| `NtAlertThread` on target thread         | N + 1         | N + 1              | TNC drain + Flipper drain  |
-| `NtReadVirtualMemory` on target          | N             | N                  | TNC scratch slot read      |
-| `NtSetIoCompletion` on stolen handle     | 1             | 1                  | Dispatch trigger           |
-| `NtAllocateVirtualMemory` on target      | 1 + P         | **0**              | Reserve + per-page commit  |
-| `NtProtectVirtualMemory` on target       | 1             | **0**              | RW -> RWX flip             |
-| `NtSetInformationThread(ThreadName)`     | N + 1         | N + 1              | TNC chunk stash + clear    |
+One generation writes a project directory (`dist/<name>` unless you pass `-o`):
 
-Writer-side (not touching the target): `NtCreateEvent` x1, `NtDuplicateObject` x1 (into target), `NtWaitForSingleObject` xN.
+| File | Content |
+|---|---|
+| `WhisperLoader/Generated.h`, `WhisperLoader/Generated.c` | Every choice of the build: hashes, key material, the encrypted payload, switches |
+| `Makefile` | Cross-build recipe for mingw-w64 |
+| `README.generated.md` | The exact command, seed, key and settings of this build |
+| `WhisperLoader.sln`, `WhisperLoader/` | The loader sources and the Visual Studio project |
 
-Grandparent-side (discovery, before Writer spawn): `NtQuerySystemInformation` x2, `NtOpenProcess` + `NtQueryInformationProcess` + `NtDuplicateObject` + `NtReadVirtualMemory` + `NtQueryVirtualMemory` per candidate.
+The same command with the same `--seed` produces byte-identical files. Without `--seed`, every build gets fresh key material. A crypto self-test (AES test vectors and hash cross-checks) runs before every generation.
 
-<br>
+## How the loader works
 
-## Demo
+The loader runs as three short-lived processes, each with one job:
 
-Tested successfully against `CrossDeviceService.exe` on Windows 11 24H2, which is a .NET-hosted ALPC service that keeps a `PAGE_EXECUTE_READWRITE` JIT code cache resident, which lets the RWX-reuse path hit end-to-end: both `NtAllocateVirtualMemory` and `NtProtectVirtualMemory` on the target are skipped entirely.
+```mermaid
+flowchart LR
+    G["Grandparent<br/>finds a target process"] -->|"encrypted message<br/>+ inherited handles"| W["Writer<br/>places the payload"]
+    W -->|"same hand-off"| F["Flipper<br/>triggers execution"]
+    G -.-> T["target process"]
+    W -.-> T
+    F -.-> T
+```
 
-**Full injection trace**: DebugView output showing the Grandparent -> Writer -> Flipper chain, target discovery with the RWX-reuse winner, Thread Name-Calling delivery into `CrossDeviceService.exe`, and the `TP_DIRECT.Callback` hand-off:
+1. **Grandparent** looks for a suitable running process: one with an idle thread-pool worker.
+2. **Writer** places the payload into that process. The payload travels there as a thread's *name* (Thread Name-Calling), so the loader needs no `NtWriteVirtualMemory` and no write access to the process.
+3. **Flipper** switches the payload's memory from read-write to read-execute and wakes the thread pool so the payload runs. The thread's original callback is restored first, so the process carries on normally.
 
-![Injection trace](images/injection-trace.png)
+By default the payload is AES-256-CBC encrypted inside the binary and decrypted only in the Writer. The loader finds API functions by hash and reaches the kernel through its own syscall stubs, so the binary imports nothing beyond the C runtime.
 
-<br>
+The two underlying techniques are described in the upstream projects: [WhisperHijack](https://github.com/Maldev-Academy/WhisperHijack) and [TpDirectCallbackHijack](https://github.com/Maldev-Academy/TpDirectCallbackHijack).
 
-**Discovery detail**: scanner output confirming the chosen process, the matched `TP_IO` / `TP_ALPC` / `TP_JOB` kind, the reused RWX region's base address and size, and the stolen `TpWorkerFactory` / `IoCompletion` handles:
+## Options
 
-![Target discovery output](images/discovery-output.png)
+`python3 tools/whispergen.py --help` lists every flag with its default.
 
-<br>
+### Payload and output
 
-**Outcome**: `cmd.exe` spawned as a direct child of `CrossDeviceService.exe`. The pool worker returned cleanly to `ntdll!NtWaitForWorkViaWorkerFactory` and the service continued running:
+| Flag | Effect |
+|---|---|
+| `--shellcode FILE` | Shellcode `.bin` to embed. Omitted: a one-byte `ret` placeholder |
+| `--exe` | Build a console EXE instead of a DLL |
+| `--exports NAMES` | DLL export names, comma-separated. Each one runs the loader once (default `Execute`) |
+| `--no-encrypt` | Embed the shellcode as raw bytes instead of AES-256-CBC |
+| `-o DIR` | Output directory (default `dist/<name>`) |
+| `--in-place` | Write into this repository instead of a project copy |
+| `--build` | Also build, and scrub the PE (Rich header, timestamps, Debug directory) unless `--no-clean-pe` is given |
+| `--cc CC` | Compiler for `--build` on Linux (default `x86_64-w64-mingw32-gcc`) |
+| `--pe FILE` | Only scrub an already-built PE file |
+| `--exe-name NAME` | Output file name (default `WhisperLoader`) |
 
-![cmd.exe spawned by CrossDeviceService.exe](images/cmd-spawned.png)
+### Behaviour: when, where and how fast
 
-<br>
+| Flag | Effect |
+|---|---|
+| `--target LIST`, `--exclude LIST` | Image names to inject into, or never to inject into. A list needs `--no-context-key` |
+| `--interactive` | Only desktop programs of the signed-in user: same session, no app container, medium integrity |
+| `--no-context-key` | Do not bind the payload key to the single `--target` name |
+| `--sleep-base MS` | Jittered sleeps before discovery, every 16 chunks and before the switch to read-execute |
+| `--sleep SEC[-SEC]` | Delay at start. A clock that barely moved aborts the run |
+| `--chunk-delay MS[-MS]`, `--flip-delay MS[-MS]` | Extra pauses between chunks, and before the switch to read-execute |
+| `--killdate DATE`, `--notbefore DATE` | Date window in `YYYY-MM-DD` |
+| `--os-build MIN[-MAX]` | Run only on these Windows build numbers |
+| `--timeout MS` | How long to wait for each chunk (default 5000) |
+| `--no-harden` | Start the child processes without the hardened mitigation policy |
+| `--no-addr-random`, `--no-page-order`, `--no-chunk-random` | Switch off the per-build randomness of allocation address, page commit order and chunk sizes |
+| `--autostart` | DLL only: start from `DllMain` when loaded by any host other than `rundll32.exe` |
 
+### Heuristic: exit instead of running
 
-## Supported Windows Versions
+| Flag | Effect |
+|---|---|
+| `--anti-vm` | Exit on a VM: CPUID hypervisor bit, hypervisor vendor string, VM vendor strings in the SMBIOS tables |
+| `--anti-parent`, `--parent LIST` | Exit unless one of these programs started the loader (default `explorer.exe`) |
+| `--anti-sandbox` | Exit when a debugger is attached, when a known analysis tool is running, or when a `--min-*` floor is not met |
+| `--min-uptime`, `--min-cpus`, `--min-ram-gb`, `--min-disk-gb`, `--min-procs` | Floors for `--anti-sandbox`: 10 minutes, 2 CPUs, 4 GB, 60 GB, 25 processes by default |
+| `--unhook-ntdll` | Load a fresh copy of `ntdll.dll` from disk and restore its code before resolving anything |
 
-Internal struct offsets in [InternalStructures.h](https://github.com/Maldev-Academy/WhisperLoader/blob/main/WhisperLoader/InternalStructures.h) have been verified against:
+### Static: what the binary looks like
 
-* Windows 10 1607 / Server 2016 LTSC   (ntdll 10.0.14393.x)
-* Windows 10 1809 / Server 2019 LTSC   (ntdll 10.0.17763.x)
-* Windows 10 21H2 / 22H2               (ntdll 10.0.19041.x)
-* Windows 11 22H2 / 23H2               (ntdll 10.0.22621.x)
-* Windows 11 24H2 / Server 2025        (ntdll 10.0.26100.x)
-* Windows 11 26H1 (Insider Preview)    (ntdll 10.0.28000.x)
+| Flag | Effect |
+|---|---|
+| `--seed N` | Make the whole build reproducible |
+| `--key HEX64` | The 32-byte payload key. Default: derived from `--seed`, else random |
+| `--hash-algo crc32\|djb2\|fnv1a\|jenkins\|random`, `--hash-seed HEX8` | How API and module names are hashed |
+| `--rename` | Rename every internal symbol per build (not with `--in-place`) |
+| `--debug` | Build with logging |
+| `--no-stub-mutate`, `--no-wipe-headers` | Keep the fixed restore-stub layout, or the loader's own PE headers in memory |
 
-The three `TppXp*CleanupGroupMemberVFuncs` RVAs are resolved at runtime via [`TppVFuncsResolver.c`](https://github.com/Maldev-Academy/WhisperLoader/blob/main/WhisperLoader/TppVFuncsResolver.c), so no per-build regeneration is required.
+## Presets
 
-<br>
+| | `--preset baseline` | `--preset hardened` |
+|---|---|---|
+| Purpose | Plain reference build | Every option on |
+| Payload | Raw bytes | AES-256-CBC |
+| Key, hash seed, hash algorithm | Zero, zero, crc32 | Random |
+| Randomness (stub, addresses, page order, chunks) | Off | On |
+| Checks | None | `--anti-parent --anti-sandbox --unhook-ntdll` |
+| Delays | None | `--sleep-base 3000 --sleep 3-8` |
+| Symbol renaming | Off | On |
 
+A flag you pass yourself always wins over the preset. `--anti-vm` is off in both, because the hypervisor bit is also set on physical machines that expose Hyper-V (VBS, WSL2, Windows Sandbox).
 
-## Known Limitations
+## Repository layout
 
-* **RWX reuse corrupts live JIT regions.** The reuse path overwrites bytes in whatever `PAGE_EXECUTE_READWRITE` `MEM_PRIVATE` region it finds first. On .NET / Chakra / V8 / JVM / Lua hosts, that region is almost always an active JIT code cache. Payload execution races against the runtime emitting new stubs into the same region. Set `REUSE_RWX_REGIONS = FALSE` to disable.
+| Path | Content |
+|---|---|
+| `tools/whispergen.py` | The generator |
+| `WhisperLoader/` | The loader sources. `Generated.h` and `Generated.c` in it are written by the generator |
+| `tests/` | Unit tests for the generator and for the C crypto and hashing code |
+| `Makefile`, `README.generated.md` | Build recipe and record for this repository's own default build |
+| `WhisperLoader.sln` | Visual Studio solution |
 
-* **Internal struct layout drift.** Future Windows builds may shift the field offsets in `TP_POOL`, `TPP_CLEANUP_GROUP_MEMBER`, `TP_IO`, `TP_ALPC`, `TP_JOB`, or `TP_DIRECT`. Verify via `dt ntdll!_TP_<kind>` in WinDbg and update [InternalStructures.h](https://github.com/Maldev-Academy/WhisperLoader/blob/main/WhisperLoader/InternalStructures.h) accordingly. 
+`make` at the repository root builds the committed default: an EXE with the placeholder payload. `README.generated.md` records the command that produced it.
 
-<br>
+## Tests
 
-## References
+```text
+python3 -m unittest tests/test_whispergen.py
+```
 
-- **TpDirectCallbackHijack** - https://github.com/Maldev-Academy/TpDirectCallbackHijack
-- **WhisperHijack** - https://github.com/Maldev-Academy/WhisperHijack
-- **Thread Name-Calling** - https://research.checkpoint.com/2024/thread-name-calling-using-thread-name-for-offense/
-- **Pool Party** - https://github.com/SafeBreach-Labs/PoolParty
-- **ApiHashing** - https://github.com/Maldev-Academy/ApiHashing
-- **AlphabeticalPolyShellGen** - https://github.com/Maldev-Academy/AlphabeticalPolyShellGen
+The tests cover the crypto self-test, the generated files (payload round trip, hashes for every algorithm, stub layout), the command line and its error messages, both output formats, symbol renaming and the PE scrub. They also compile the C crypto and hashing code on the host and compare it with the generator; those checks need `gcc` and are skipped when it is missing.
+
+## Windows versions and limitations
+
+- The thread-pool structure offsets come from upstream, which verified them on Windows 10 1607 up to Windows 11 24H2 and an Insider build (see the upstream README for the list). The generator's EXE build ran end to end on Windows 11 build 26300.
+- The payload's memory is read-execute while it runs. Shellcode that writes into its own code faults; there is no RWX fallback.
+- A new Windows build can change the internal structures declared in `InternalStructures.h`.
+- 64-bit only.
+
+## License and credits
+
+Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
+
+WhisperLoader and its two underlying projects are by Maldev Academy: [WhisperHijack](https://github.com/Maldev-Academy/WhisperHijack) and [TpDirectCallbackHijack](https://github.com/Maldev-Academy/TpDirectCallbackHijack). The techniques were introduced by hasherezade ([Thread Name-Calling](https://research.checkpoint.com/2024/thread-name-calling-using-thread-name-for-offense/), Check Point Research) and Alon Leviev ([Pool Party](https://www.safebreach.com/blog/process-injection-using-windows-thread-pools/), SafeBreach Labs).

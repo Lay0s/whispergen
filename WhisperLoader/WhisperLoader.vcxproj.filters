@@ -51,6 +51,15 @@
     <ClCompile Include="TppVFuncsResolver.c">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="WlCrypto.c">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="WlRules.c">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="Generated.c">
+      <Filter>Source Files</Filter>
+    </ClCompile>
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="Structures.h">
@@ -72,6 +81,15 @@
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="Common.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="WlCrypto.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="WlRules.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="Generated.h">
       <Filter>Header Files</Filter>
     </ClInclude>
   </ItemGroup>

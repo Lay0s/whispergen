@@ -2,98 +2,77 @@
 // WhisperLoader - Licensed under the Apache License, Version 2.0 (the "License")
 // https://github.com/Maldev-Academy/WhisperLoader
 
-#include "ResolveAPIs.h"
+#include "Common.h"
 
+//
+// API hashing with a per-build algorithm (WL_HASH_ALG in Generated.h: CRC32b, DJB2 or FNV-1a, implemented in
+// WlCrypto.c) and a per-build seed (WL_HASH_SEED) XORed into every value:
+//
+//   HashStringA / HashIStringA    export names as ANSI bytes (used by GetProcAddressH)
+//   HashStringW / HashIStringW    module and image names as UTF-16 code units (GetModuleHandleH, selection rules)
+//
+// The case-insensitive variants fold ASCII 'A'-'Z' to lowercase before mixing.
+//
 
-#define INITIAL_HASH		0xFFFFFFFF		// Standard CRC32 initial value (all bits set)
-#define CRC_POLYNOMIAL		0xEDB88320		// Reversed CRC-32/ISO-HDLC polynomial (canonical Crc32b)
- 
-
-// Generate Crc32b hashes from Ascii input string
-UINT32 HashStringCrc32bA(IN PCHAR pszString) 
+UINT32 HashStringA(IN PCHAR pszString)
 {
-	UINT32	uHash		= INITIAL_HASH;
-	SIZE_T	cbIndex		= 0x00;
-	SIZE_T	cbLength	= (SIZE_T)lstrlenA(pszString);
- 
-	while (cbIndex != cbLength)
-	{
-		uHash ^= (BYTE)pszString[cbIndex++];
- 
-		for (INT i = 0; i < 8; i++)
-			uHash = (uHash >> 1) ^ (CRC_POLYNOMIAL & (0 - (uHash & 1)));
-	}
- 
-	return ~uHash;
+    UINT32  uHash   = WlHashInit(WL_HASH_ALG);
+    SIZE_T  cbIndex = 0,
+            cbLength = strlen(pszString);
+
+    while (cbIndex != cbLength)
+        uHash = WlHashUpdate(WL_HASH_ALG, uHash, (UINT32)(UCHAR)pszString[cbIndex++]);
+
+    return WlHashFinal(WL_HASH_ALG, uHash, WL_HASH_SEED);
 }
 
 
-// Generate Crc32b hashes from an ANSI input string, case-insensitive 
-UINT32 HashIStringCrc32bA(IN PCHAR pszString)
+UINT32 HashIStringA(IN PCHAR pszString)
 {
-	UINT32	uHash		= INITIAL_HASH;
-	SIZE_T	cbIndex		= 0x00;
-	SIZE_T	cbLength	= (SIZE_T)lstrlenA(pszString);
-	BYTE	bChar		= 0x00;
+    UINT32  uHash   = WlHashInit(WL_HASH_ALG);
+    SIZE_T  cbIndex = 0,
+            cbLength = strlen(pszString);
+    UCHAR   uChar   = 0;
 
-	while (cbIndex != cbLength)
-	{
-		bChar = (BYTE)pszString[cbIndex++];
+    while (cbIndex != cbLength)
+    {
+        uChar = (UCHAR)pszString[cbIndex++];
+        if (uChar >= 'A' && uChar <= 'Z')
+            uChar += 0x20;
+        uHash = WlHashUpdate(WL_HASH_ALG, uHash, uChar);
+    }
 
-		// Flip bit 5 (0x20) on uppercase ASCII to map it to its lowercase counterpart
-		if (bChar >= 'A' && bChar <= 'Z')
-			bChar += 0x20;
-
-		uHash ^= bChar;
-
-		for (INT i = 0; i < 8; i++)
-			uHash = (uHash >> 1) ^ (CRC_POLYNOMIAL & (0 - (uHash & 1)));
-	}
-
-	return ~uHash;
-}
-
- 
-// Generate Crc32b hashes from wide-character input string
-UINT32 HashStringCrc32bW(IN PWCHAR pwszString) 
-{
-	UINT32	uHash		= INITIAL_HASH;
-	SIZE_T	cbIndex		= 0x00;
-	SIZE_T	cbLength	= (SIZE_T)lstrlenW(pwszString);
- 
-	while (cbIndex != cbLength)
-	{
-		uHash ^= (WCHAR)pwszString[cbIndex++];
- 
-		for (INT i = 0; i < 8; i++)
-			uHash = (uHash >> 1) ^ (CRC_POLYNOMIAL & (0 - (uHash & 1)));
-	}
- 
-	return ~uHash;
+    return WlHashFinal(WL_HASH_ALG, uHash, WL_HASH_SEED);
 }
 
 
-// Generate Crc32b hashes from wide-character input string, case-insensitive 
-UINT32 HashIStringCrc32bW(IN PWCHAR pwszString)
+UINT32 HashStringW(IN PWCHAR pwszString)
 {
-	UINT32	uHash		= INITIAL_HASH;
-	SIZE_T	cbIndex		= 0x00;
-	SIZE_T	cbLength	= (SIZE_T)lstrlenW(pwszString);
-	WCHAR	wChar		= 0x00;
+    UINT32  uHash   = WlHashInit(WL_HASH_ALG);
+    SIZE_T  cbIndex = 0,
+            cbLength = wcslen(pwszString);
 
-	while (cbIndex != cbLength)
-	{
-		wChar = (WCHAR)pwszString[cbIndex++];
+    while (cbIndex != cbLength)
+        uHash = WlHashUpdate(WL_HASH_ALG, uHash, (UINT32)pwszString[cbIndex++]);
 
-		// Flip bit 5 (0x20) on uppercase ASCII to map it to its lowercase counterpart
-		if (wChar >= L'A' && wChar <= L'Z')
-			wChar += 0x20;
+    return WlHashFinal(WL_HASH_ALG, uHash, WL_HASH_SEED);
+}
 
-		uHash ^= wChar;
 
-		for (INT i = 0; i < 8; i++)
-			uHash = (uHash >> 1) ^ (CRC_POLYNOMIAL & (0 - (uHash & 1)));
-	}
+UINT32 HashIStringW(IN PWCHAR pwszString)
+{
+    UINT32  uHash   = WlHashInit(WL_HASH_ALG);
+    SIZE_T  cbIndex = 0,
+            cbLength = wcslen(pwszString);
+    WCHAR   wChar   = 0;
 
-	return ~uHash;
+    while (cbIndex != cbLength)
+    {
+        wChar = pwszString[cbIndex++];
+        if (wChar >= L'A' && wChar <= L'Z')
+            wChar += 0x20;
+        uHash = WlHashUpdate(WL_HASH_ALG, uHash, (UINT32)wChar);
+    }
+
+    return WlHashFinal(WL_HASH_ALG, uHash, WL_HASH_SEED);
 }
