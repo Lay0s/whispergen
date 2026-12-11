@@ -174,32 +174,6 @@ static BOOL InitializeFunctionsGlobal()
     return TRUE;
 }
 
-//
-// Close any handles currently held by g_tpInjectTarget and zero it out.
-//
-static VOID CleanupTpInjectTarget()
-{
-    if (g_tpInjectTarget.hIoCompletion)
-    {
-        INITIALIZE_SYSCALL(g_Syscalls.ntClose);
-        (VOID)INVOKE_SYSCALL(g_tpInjectTarget.hIoCompletion);
-    }
-    
-    if (g_tpInjectTarget.hThread)
-    {
-        INITIALIZE_SYSCALL(g_Syscalls.ntClose);
-        (VOID)INVOKE_SYSCALL(g_tpInjectTarget.hThread);
-    }
-    
-    if (g_tpInjectTarget.hProcess)
-    {
-        INITIALIZE_SYSCALL(g_Syscalls.ntClose);
-        (VOID)INVOKE_SYSCALL(g_tpInjectTarget.hProcess);
-    }
-
-    memset(&g_tpInjectTarget, 0, sizeof(g_tpInjectTarget));
-}
-
 #pragma endregion   // Initialization & Cleanup
 
 // ==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==
@@ -1116,9 +1090,9 @@ static PVOID AllocateVirtualMemory(IN HANDLE hProcess, IN ULONG uLength, IN ULON
                 DBG("[!] NtAllocateVirtualMemory Failed With Error: 0x%.8X", (UINT)(ntStatus));
                 return NULL;
             }
-
-            DBG("[i] Committed Page %lu/%lu (Index %lu)", uPage + 1, uPages, uOrder[uPage]);
         }
+
+        DBG("[i] Committed %lu Pages (%s Order)", uPages, WL_PAGE_ORDER_RANDOM ? "Shuffled" : "Sequential");
 
         uGranularityAlloc += BasicInfo.AllocationGranularity;
     }
