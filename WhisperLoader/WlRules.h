@@ -62,7 +62,7 @@ typedef struct _WL_SYSTEM_FIRMWARE_TABLE_INFORMATION
 #define SYMBOLIC_LINK_QUERY             0x0001
 #endif
 
-#define WL_STATUS_PORT_NOT_SET          ((NTSTATUS)0xC000035A)
+#define WL_STATUS_PORT_NOT_SET          ((NTSTATUS)0xC0000353)   // STATUS_PORT_NOT_SET: the clean answer of ProcessDebugObjectHandle
 #define WL_FIRMWARE_TABLE_GET           1           // SystemFirmwareTableInformation.Action
 #define WL_FIRMWARE_PROVIDER_RSMB       0x52534D42  // 'RSMB' (SMBIOS tables)
 
