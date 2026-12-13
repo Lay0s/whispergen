@@ -6,7 +6,8 @@ Covers the self-test (known answers), the generated files (round-trip of the emb
 every algorithm, stub layout, allocation candidates, masked string blobs), --rename, the CLI (help groups, every
 validation error, presets), the project copy / vcxproj patch for both formats, Makefile / README.generated.md,
 the PE scrub, a mocked --build and - through gcc - the C implementations in WhisperLoader/WlCrypto.c against
-the arrays a fresh build emitted.
+the arrays a fresh build emitted, and the example payload in examples/ (assembled from source; emulated when
+the `unicorn` package is installed).
 """
 import atexit
 import contextlib
@@ -907,6 +908,163 @@ class DbgFormatStrings(unittest.TestCase):
                 seen += 1
                 self.assertIn(m.group(1) or "", self.STANDARD_MODIFIERS, f"{path.name}: {m.group(0)}")
         self.assertGreater(seen, 100)
+
+
+def unicorn_installed():
+    import importlib.util
+    return importlib.util.find_spec("unicorn") is not None
+
+
+class CalcShellcode(unittest.TestCase):
+    """The example payload: examples/CalcShellcode.asm assembles to examples/calc.bin and - with the
+    `unicorn` package installed (pip install unicorn) - runs emulated on a 64-bit CPU against a synthetic PEB,
+    loader module list and export directory. The payload is mapped read + execute only, as the loader maps it
+    (the region is flipped to RX before it runs), so a write to its own code would fault the emulation."""
+
+    ASM, BIN = REPO / "examples" / "CalcShellcode.asm", REPO / "examples" / "calc.bin"
+    SAVED = {"rbx": 0x1111111111111111, "rsi": 0x2222222222222222, "rdi": 0x3333333333333333, "rbp": 0x4444444444444444,
+             "r12": 0x5555555555555555, "r13": 0x6666666666666666, "r14": 0x7777777777777777, "r15": 0x123456789ABCDEF0}
+    KERNEL32 = [("AbortDoc", 0x1300), ("AcquireSRWLockExclusive", 0x1308), ("WinExec", 0x1320), ("WriteConsoleA", 0x1340)]
+    K32 = 0x7FF00000 + 0x200000                                                     # third module in the standard layout
+
+    @unittest.skipUnless(shutil.which("as") and shutil.which("objcopy") and shutil.which("readelf"), "binutils not available")
+    def test_bin_matches_source(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            obj, flat = Path(tmp) / "calc.o", Path(tmp) / "calc.bin"
+            subprocess.run(["as", "--64", "-o", str(obj), str(self.ASM)], check=True)
+            r = subprocess.run(["readelf", "-r", str(obj)], capture_output=True, text=True, check=True)
+            self.assertNotRegex(r.stdout, r"^[0-9a-f]{8,16}\s+[0-9a-f]{16}\s+", re.M)        # position independent: no relocations
+            subprocess.run(["objcopy", "-O", "binary", "-j", ".text", str(obj), str(flat)], check=True)
+            self.assertEqual(flat.read_bytes(), self.BIN.read_bytes())
+
+    @staticmethod
+    def fake_image(exports, with_export_dir=True):
+        """A minimal PE32+ image whose export directory lists `exports` [(name, function rva)]: enough for
+        DOS header -> NT headers -> DataDirectory[0] -> IMAGE_EXPORT_DIRECTORY."""
+        img = bytearray(0x2000)
+        img[0:2] = b"MZ"
+        struct.pack_into("<I", img, 0x3C, 0x80)
+        img[0x80:0x84] = b"PE\x00\x00"
+        struct.pack_into("<H", img, 0x84, 0x20B)                                      # optional header magic: PE32+
+        if with_export_dir:
+            struct.pack_into("<I", img, 0x80 + 0x88, 0x1000)                          # DataDirectory[0].VirtualAddress
+        rva, names = 0x1100, []
+        for name, _ in exports:
+            raw = name.encode() + b"\0"
+            img[rva:rva + len(raw)] = raw
+            names.append(rva)
+            rva += len(raw) + 1
+        n = len(exports)
+        struct.pack_into("<IIHHIIIIIII", img, 0x1000, 0, 0, 0, 0, 0x1080, 1, n, n, 0x1220, 0x1240, 0x1260)
+        for i, (_, fn) in enumerate(exports):
+            struct.pack_into("<I", img, 0x1220 + 4 * i, fn)                           # AddressOfFunctions
+            struct.pack_into("<I", img, 0x1240 + 4 * i, names[i])                     # AddressOfNames
+            struct.pack_into("<H", img, 0x1260 + 2 * i, i)                            # AddressOfNameOrdinals
+        return bytes(img)
+
+    def emulate(self, modules, entry_mod16=8):
+        """modules: [(image bytes, rva of the fake WinExec or None)] in loader-list order. The payload is
+        entered at CODE with a return address on the stack whose misalignment is entry_mod16."""
+        import unicorn
+        from unicorn import x86_const as X
+        reg = lambda n: getattr(X, "UC_X86_REG_" + n.upper())
+        q = lambda v: struct.pack("<Q", v)
+        PEB, LDR, HEAD = 0x700000, 0x701000, 0x701020
+        CODE, STACK, STACK_TOP, CALLER = 0x1BF0000, 0x200000, 0x220000, 0x300000
+        RW = unicorn.UC_PROT_READ | unicorn.UC_PROT_WRITE
+        mu = unicorn.Uc(unicorn.UC_ARCH_X86, unicorn.UC_MODE_64)
+        mu.mem_map(CODE, 0x1000, unicorn.UC_PROT_READ | unicorn.UC_PROT_EXEC)        # the loader's RX payload region
+        mu.mem_write(CODE, self.BIN.read_bytes())
+        mu.mem_map(CALLER, 0x1000, unicorn.UC_PROT_READ | unicorn.UC_PROT_EXEC)
+        mu.mem_map(STACK, STACK_TOP - STACK, RW)
+        mu.mem_map(PEB, 0x3000, RW)
+        mu.reg_write(X.UC_X86_REG_GS_BASE, PEB)                                       # gs:[0x60] -> PEB pointer
+        mu.mem_write(PEB + 0x60, q(PEB))
+        mu.mem_write(PEB + 0x18, q(LDR))
+        mu.mem_write(HEAD, q(0x701100))                                               # list head -> first entry (Flink)
+        winexec = []
+        for i, (img, fn) in enumerate(modules):
+            base = 0x7FF00000 + 0x100000 * i
+            mu.mem_map(base, 0x2000, RW | unicorn.UC_PROT_EXEC)
+            mu.mem_write(base, img)
+            entry = 0x701100 + 0x100 * i                                              # InMemoryOrderLinks entry
+            mu.mem_write(entry, q(0x701100 + 0x100 * (i + 1) if i + 1 < len(modules) else HEAD) + q(HEAD))
+            mu.mem_write(entry + 0x20, q(base))                                       # DllBase
+            if fn:
+                winexec.append(base + fn)
+            mu.mem_write(HEAD + 8, q(entry))                                           # head -> last entry (Blink)
+        calls, stopped = [], []
+
+        def on_code(uc, address, size, data):
+            if address in winexec:                                                     # the fake WinExec: record, then return
+                rsp, rcx = uc.reg_read(reg("rsp")), uc.reg_read(reg("rcx"))
+                calls.append((bytes(uc.mem_read(rcx, 9)), uc.reg_read(reg("rdx")), rsp % 16, address))
+                ret, = struct.unpack("<Q", uc.mem_read(rsp, 8))
+                uc.reg_write(reg("rsp"), rsp + 8)
+                uc.reg_write(reg("rax"), 42)                                           # WinExec's return value
+                uc.reg_write(reg("rip"), ret)
+            elif address == CALLER:
+                stopped.append(1)
+                uc.emu_stop()
+
+        mu.hook_add(unicorn.UC_HOOK_CODE, on_code)
+        for name, value in self.SAVED.items():
+            mu.reg_write(reg(name), value)
+        for name in ("rax", "rcx", "rdx", "r8", "r9", "r10", "r11"):
+            mu.reg_write(reg(name), 0xDEADBEEF00000000 + len(name))
+        entry_rsp = STACK_TOP - 0x100 + entry_mod16
+        mu.mem_write(entry_rsp, q(CALLER))
+        mu.reg_write(reg("rsp"), entry_rsp)
+        mu.emu_start(CODE, 0, count=100000)
+        self.assertEqual(stopped, [1])                                                 # came back through its own return address
+        return dict(calls=calls, rax=mu.reg_read(reg("rax")), rsp=mu.reg_read(reg("rsp")), entry_rsp=entry_rsp,
+                    regs_ok=all(mu.reg_read(reg(n)) == v for n, v in self.SAVED.items()))
+
+    def assert_clean_return(self, r):
+        self.assertTrue(r["regs_ok"])                                                  # every non-volatile register intact
+        self.assertEqual((r["rax"], r["rsp"]), (0, r["entry_rsp"] + 8))                # returns 0 to the thread pool worker
+
+    @unittest.skipUnless(unicorn_installed(), "unicorn not installed (pip install unicorn)")
+    def test_emulation_enforces_rx(self):
+        """The protection the emulation relies on: a guest write into the payload page must fault."""
+        import unicorn
+        mu = unicorn.Uc(unicorn.UC_ARCH_X86, unicorn.UC_MODE_64)
+        mu.mem_map(0x1BF0000, 0x1000, unicorn.UC_PROT_READ | unicorn.UC_PROT_EXEC)
+        mu.mem_write(0x1BF0000, bytes.fromhex("C6050000000090C3"))                     # mov byte [rip+0], 0x90 ; ret
+        with self.assertRaises(unicorn.UcError) as cm:
+            mu.emu_start(0x1BF0000, 0, count=10)
+        self.assertEqual(cm.exception.errno, unicorn.UC_ERR_WRITE_PROT)
+
+    @unittest.skipUnless(unicorn_installed(), "unicorn not installed (pip install unicorn)")
+    def test_emulated_standard_layout(self):
+        r = self.emulate([(self.fake_image([], with_export_dir=False), None),                     # the EXE: no exports
+                          (self.fake_image([("NtClose", 0x1300), ("ZzzTest", 0x1310)]), None),    # ntdll: no WinExec
+                          (self.fake_image(self.KERNEL32), 0x1320)])                            # kernel32.dll
+        self.assertEqual(r["calls"], [(b"calc.exe\0", 1, 8, self.K32 + 0x1320)])                  # WinExec("calc.exe", SW_SHOW), ABI-aligned
+        self.assert_clean_return(r)
+
+    @unittest.skipUnless(unicorn_installed(), "unicorn not installed (pip install unicorn)")
+    def test_emulated_other_layouts(self):
+        k32 = self.fake_image(self.KERNEL32)
+        for label, modules, entry_mod16, addr in (
+                ("entry stack 16-aligned", [(k32, 0x1320)], 0, 0x7FF00000 + 0x1320),
+                ("junk and export-less modules first",
+                 [(bytes(0x2000), None), (self.fake_image([]), None), (k32, 0x1320)], 8, self.K32 + 0x1320),
+                ("WinExec is the first export", [(self.fake_image([("WinExec", 0x1300), ("WriteConsoleA", 0x1340)]), 0x1300)], 8,
+                 0x7FF00000 + 0x1300),
+                ("WinExec is the last export", [(self.fake_image([("AbortDoc", 0x1300), ("WinExec", 0x1320)]), 0x1320)], 8,
+                 0x7FF00000 + 0x1320),
+                ("another function in the WinExec slot", [(self.fake_image([("WinExec", 0x1310)]), 0x1310)], 8, 0x7FF00000 + 0x1310)):
+            with self.subTest(label):
+                r = self.emulate(modules, entry_mod16)
+                self.assertEqual(r["calls"], [(b"calc.exe\0", 1, 8, addr)])           # exactly the function behind the name
+                self.assert_clean_return(r)
+
+    @unittest.skipUnless(unicorn_installed(), "unicorn not installed (pip install unicorn)")
+    def test_emulated_without_winexec(self):
+        r = self.emulate([(self.fake_image([("NtClose", 0x1300)]), 0x1300), (bytes(0x2000), None)])
+        self.assertEqual(r["calls"], [])                                                 # nothing is called when the name is nowhere
+        self.assert_clean_return(r)
 
 
 if __name__ == "__main__":

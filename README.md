@@ -4,7 +4,7 @@
 
 You pick options on the command line. The tool writes a complete, buildable loader project - a DLL or an EXE - with those choices already built in, so each build can be made to look and behave differently.
 
-**This repository contains no shellcode.** A build made without `--shellcode` embeds a one-byte `ret` placeholder that does nothing. To embed your own, pass the file with `--shellcode`.
+**The only shellcode in this repository is the example in `examples/`,** a small payload that opens the Windows Calculator. To embed your own, pass the file with `--shellcode`. A build made without `--shellcode` embeds a one-byte `ret` placeholder that does nothing.
 
 For authorised security testing and research only.
 
@@ -12,16 +12,17 @@ For authorised security testing and research only.
 
 ```text
 python3 tools/whispergen.py --selftest                                   # 1. check the tool
-python3 tools/whispergen.py --shellcode payload.bin --out dist/build     # 2. generate a project (a DLL by default)
-make -C dist/build                                                       # 3. build it
-rundll32 dist/build/WhisperLoader.dll,Execute                            # 4. run it on Windows
+python3 tools/whispergen.py --shellcode examples/calc.bin --out dist/calc --exe --debug --interactive --seed 42   # 2. generate
+make -C dist/calc                                                        # 3. build it
 ```
 
 On Windows, step 3 is:
 
 ```text
-msbuild dist\build\WhisperLoader.sln /p:Configuration=Release /p:Platform=x64
+msbuild dist\calc\WhisperLoader.sln /p:Configuration=Release /p:Platform=x64
 ```
+
+4. Copy `dist/calc/WhisperLoader.exe` to a Windows machine and start it. The Calculator opens after a moment. A console window flashes a few times, and `WhisperLoader.log` appears next to the EXE.
 
 **Requirements**
 
@@ -30,10 +31,13 @@ msbuild dist\build\WhisperLoader.sln /p:Configuration=Release /p:Platform=x64
 - To build on Windows: Visual Studio 2022 with the "Desktop development with C++" workload. The project uses toolset v143 and MASM.
 - To run: 64-bit Windows 10 or 11.
 
-**Two useful variations**
+**What the quick start uses**
 
-- `--exe` builds a console program (`WhisperLoader.exe`) instead of the DLL. Start it directly.
-- `--debug` makes the loader log what it does: to `WhisperLoader.log` next to its own file, to a debugger such as DebugView, and to the console.
+- `examples/calc.bin`: the example payload. `--shellcode` takes any shellcode `.bin` in its place.
+- `--exe`: a console program (`WhisperLoader.exe`) instead of the default DLL.
+- `--debug`: the loader logs what it does, to `WhisperLoader.log` next to its own file, to a debugger such as DebugView, and to the console.
+- `--interactive`: only desktop programs of the signed-in user are chosen as the target, so the Calculator opens on the visible desktop.
+- `--seed 42`: the same build every time. Omit it for a fresh one each run.
 
 ## What you get
 
@@ -147,6 +151,7 @@ A flag you pass yourself always wins over the preset. `--anti-vm` is off in both
 | `tools/whispergen.py` | The generator |
 | `WhisperLoader/` | The loader sources. `Generated.h` and `Generated.c` in it are written by the generator |
 | `tests/` | Unit tests for the generator and for the C crypto and hashing code |
+| `examples/` | The example payload: `CalcShellcode.asm` and the assembled `calc.bin` |
 | `Makefile`, `README.generated.md` | Build recipe and record for this repository's own default build |
 | `WhisperLoader.sln` | Visual Studio solution |
 
@@ -158,11 +163,12 @@ A flag you pass yourself always wins over the preset. `--anti-vm` is off in both
 python3 -m unittest tests/test_whispergen.py
 ```
 
-The tests cover the crypto self-test, the generated files (payload round trip, hashes for every algorithm, stub layout), the command line and its error messages, both output formats, symbol renaming and the PE scrub. They also compile the C crypto and hashing code on the host and compare it with the generator; those checks need `gcc` and are skipped when it is missing.
+The tests cover the crypto self-test, the generated files (payload round trip, hashes for every algorithm, stub layout), the command line and its error messages, both output formats, symbol renaming and the PE scrub. They also compile the C crypto and hashing code on the host and compare it with the generator; those checks need `gcc` and are skipped when it is missing. The example payload is assembled from its source and compared with the committed `.bin`; with the `unicorn` package installed it is emulated as well.
 
 ## Windows versions and limitations
 
-- The thread-pool structure offsets come from upstream, which verified them on Windows 10 1607 up to Windows 11 24H2 and an Insider build (see the upstream README for the list). The generator's EXE build ran end to end on Windows 11 build 26300.
+- Tested on Windows: the EXE form built with mingw-w64 with the example payload, end to end on Windows 11 build 26300. The DLL form and the Visual Studio build have not been run on Windows yet.
+- The thread-pool structure offsets come from upstream, which verified them on Windows 10 1607 up to Windows 11 24H2 and an Insider build (see the upstream README for the list).
 - The payload's memory is read-execute while it runs. Shellcode that writes into its own code faults; there is no RWX fallback.
 - A new Windows build can change the internal structures declared in `InternalStructures.h`.
 - 64-bit only.
