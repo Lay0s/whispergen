@@ -2418,11 +2418,12 @@ static BOOL WlIsHexW(IN WCHAR w)
 
 //
 // DLL form: every export of WL_EXPORT_LIST is `void NAME(void)`. rundll32.exe "<dll>,<name>" calls it, and so does
-// any host through GetProcAddress. The role comes from the process command line (PEB, no Win32): a trailing hex
-// blob is the message of a child role spawned as rundll32.exe "<dll>,<export>" <hex blob>, anything else is the
-// Grandparent. rundll32 exits when the export returns; the children it spawned are independent processes.
+// any host through GetProcAddress. The role comes from the process command line (PEB, no Win32): a last argument
+// made only of hex digits is the message of a child role, spawned as rundll32.exe "<dll>,<export>" <hex blob>.
+// Any other last argument (the "<dll>,<export>" of a Grandparent's own command line, for one) means Grandparent.
+// rundll32 exits when the export returns; the children it spawned are independent processes.
 //
-// 1 = child message parsed, 0 = no blob (Grandparent), -1 = a blob-shaped argument that is not a valid message
+// 1 = child message parsed, 0 = no message (Grandparent), -1 = an all-hex argument that is not a valid message
 //
 static INT WlChildFromCommandLine(OUT WL_CHILD_MSG* pMsg)
 {
@@ -2439,15 +2440,18 @@ static INT WlChildFromCommandLine(OUT WL_CHILD_MSG* pMsg)
     while (pwszTail > pCmd->Buffer && (pwszTail[-1] == L' ' || pwszTail[-1] == L'\t'))
         pwszTail--;
 
-    pwszBlob = pwszTail;
-    while (pwszBlob > pCmd->Buffer && WlIsHexW(pwszBlob[-1]))
+    pwszBlob = pwszTail;                                            // the last argument: back to the preceding blank
+    while (pwszBlob > pCmd->Buffer && pwszBlob[-1] != L' ' && pwszBlob[-1] != L'\t')
         pwszBlob--;
 
     cch = (SIZE_T)(pwszTail - pwszBlob);
-    if (!cch)
-        return 0;
+    for (SIZE_T i = 0; i < cch; i++)
+    {
+        if (!WlIsHexW(pwszBlob[i]))
+            return 0;                                               // not a message: the Grandparent's own command line
+    }
 
-    if (cch != 2 * WL_CHILD_MSG_ENC_LEN || pwszBlob == pCmd->Buffer)
+    if (cch != 2 * WL_CHILD_MSG_ENC_LEN)
         return -1;
 
     memcpy(wzBlob, pwszBlob, cch * sizeof(WCHAR));                 // WlChildParseW wants a NUL-terminated string
