@@ -74,6 +74,7 @@ typedef struct _WL_SYSTEM_FIRMWARE_TABLE_INFORMATION
 #define WL_FILE_SYNCHRONOUS_IO_NONALERT  0x0020
 #define WL_VIEW_SHARE                   1           // SECTION_INHERIT ViewShare
 #define WL_SEC_TEXT_NAME                (ULONG)('.' | ('t' << 8) | ('e' << 16) | ('x' << 24))   // ".text", built not stored
+#define WL_PAGE_SIZE                    0x1000      // x64 page size
 
 // ==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==
 
