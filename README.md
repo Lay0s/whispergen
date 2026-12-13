@@ -167,7 +167,7 @@ The tests cover the crypto self-test, the generated files (payload round trip, h
 
 ## Windows versions and limitations
 
-- Tested on Windows: the EXE form built with mingw-w64 with the example payload, end to end on Windows 11 build 26300. The DLL form and the Visual Studio build have not been run on Windows yet.
+- Tested on Windows: builds made with mingw-w64 with the example payload, run in the logged-on session end to end on Windows 11 build 26300: the EXE form, the DLL form loaded by `rundll32.exe`, the EXE form with `--anti-parent --anti-sandbox --unhook-ntdll`, and `--preset hardened`. The Visual Studio build has not been run on Windows yet.
 - The thread-pool structure offsets come from upstream, which verified them on Windows 10 1607 up to Windows 11 24H2 and an Insider build (see the upstream README for the list).
 - The payload's memory is read-execute while it runs. Shellcode that writes into its own code faults; there is no RWX fallback.
 - A new Windows build can change the internal structures declared in `InternalStructures.h`.
