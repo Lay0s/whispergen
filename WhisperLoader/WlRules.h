@@ -70,6 +70,7 @@ typedef struct _WL_SYSTEM_FIRMWARE_TABLE_INFORMATION
 // does not define with these names
 #define WL_SEC_IMAGE                    0x01000000
 #define WL_SECTION_MAP_READ             0x0004
+#define WL_FILE_DIRECTORY_FILE           0x0001
 #define WL_FILE_NON_DIRECTORY_FILE       0x0040
 #define WL_FILE_SYNCHRONOUS_IO_NONALERT  0x0020
 #define WL_VIEW_SHARE                   1           // SECTION_INHERIT ViewShare

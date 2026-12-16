@@ -859,7 +859,7 @@ BOOL WlGlobalRule(VOID)
         INITIALIZE_SYSCALL(g_Syscalls.ntOpenFile);
         ntStatus = (NTSTATUS)INVOKE_SYSCALL(&hDir, FILE_READ_ATTRIBUTES | SYNCHRONIZE, &oa, &IoStatusBlock,
                                             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                            FILE_DIRECTORY_FILE | WL_FILE_SYNCHRONOUS_IO_NONALERT);
+                                            WL_FILE_DIRECTORY_FILE | WL_FILE_SYNCHRONOUS_IO_NONALERT);
         if (NT_SUCCESS(ntStatus))
         {
             INITIALIZE_SYSCALL(g_Syscalls.ntQueryVolumeInformationFile);

@@ -2,6 +2,7 @@
 // WhisperLoader - Licensed under the Apache License, Version 2.0
 // https://github.com/Maldev-Academy/WhisperLoader
 
+#define _CRT_SECURE_NO_WARNINGS // the log file is written with _snwprintf and _wopen, which MSVC refuses otherwise
 #include "Common.h"            // the PEB process parameters locate the log file (DbgMacros.h comes with it)
 
 #if defined(_DEBUG) || WL_DEBUG
@@ -105,9 +106,6 @@ static BOOL WlDebugLogPath(OUT PWSTR pwszLog, IN ULONG cchLog)
 
     *pwszEnd = L'\0';
 
-#if defined(_MSC_VER)
-#pragma warning(suppress: 4996)                           // _snwprintf: CRT-only formatting
-#endif
     (VOID)_snwprintf(pwszLog, (SIZE_T)cchLog, L"%s\\%s", wzImage, WL_DEBUG_LOG_W);
     pwszLog[cchLog - 1] = L'\0';
     return TRUE;
@@ -141,9 +139,6 @@ static INT WlOpenDebugLog(VOID)
 
         if (pwszTemp && wcslen(pwszTemp) + 2 + wcslen(WL_DEBUG_LOG_W) < ARRAYSIZE(wszNextToImage))
         {
-#if defined(_MSC_VER)
-#pragma warning(suppress: 4996)                           // _snwprintf: CRT-only formatting
-#endif
             (VOID)_snwprintf(wszNextToImage, ARRAYSIZE(wszNextToImage), L"%s\\%s", pwszTemp, WL_DEBUG_LOG_W);
             wszNextToImage[ARRAYSIZE(wszNextToImage) - 1] = L'\0';
             fd = _wopen(wszNextToImage, _O_WRONLY | _O_CREAT | _O_APPEND | _O_BINARY, _S_IREAD | _S_IWRITE);

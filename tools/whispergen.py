@@ -636,6 +636,10 @@ def patch_vcproj(text: str, exe_name: str, is_dll: bool, debug: bool) -> str:
 
     anchor = "<PropertyGroup Condition=\"'$(Configuration)|$(Platform)'=='Release|x64'\" Label=\"Configuration\">"
     text = _replace_once(text, anchor, f"{anchor}\n    <TargetName>{exe_name}</TargetName>")
+
+    # No toolset is named: the project builds with the one Visual Studio brings (v143 in 2022, v145 in 2026).
+    # A project that names v143 fails to build on a newer Visual Studio that has only its own toolset.
+    text = re.sub(r"[ \t]*<PlatformToolset>[^<]*</PlatformToolset>\r?\n", "", text)
     return text
 
 
