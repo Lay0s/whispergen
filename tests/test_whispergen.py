@@ -672,7 +672,7 @@ class Outputs(ScratchDir):
         self.assertEqual((macro(hdr, "WL_IS_DLL"), macro(hdr, "WL_ENCRYPT"), macro(hdr, "WL_EXPORT_COUNT")), ("0", "1", "0"))
         self.assertEqual(macro(hdr, "WL_EXPORT_FIRST_STR"), 'L""')
         self.assertIn(str(proj), stdout)
-        self.assertIn(str(proj / "x64" / "Release" / "foo.exe"), stdout)
+        self.assertIn(str(out / "x64" / "Release" / "foo.exe"), stdout)      # msbuild puts it next to the solution
         self.check_makefile(out, "foo.exe", "-municode")
 
         out2 = self.tmp / "dbg"

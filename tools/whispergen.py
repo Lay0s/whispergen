@@ -1119,7 +1119,7 @@ def print_summary(args, d: dict, proj: Path) -> None:
     root = REPO if args.in_place else args.out
     print(f"    output          : {proj}")
     print(f"    build           : make -C {root} CC={args.cc}  ->  {root / d['file_name']}   (Windows: msbuild -> "
-          f"{root / 'WhisperLoader' / 'x64' / 'Release' / d['file_name']})")
+          f"{root / 'x64' / 'Release' / d['file_name']})")
 
 
 def run_build(args, d: dict, out: Path, rng: random.Random) -> None:
@@ -1130,7 +1130,7 @@ def run_build(args, d: dict, out: Path, rng: random.Random) -> None:
             print("[!] msbuild not found", file=sys.stderr)
             sys.exit(3)
         cmd = [msbuild, str(out / "WhisperLoader.sln"), "/t:Rebuild", "/p:Configuration=Release", "/p:Platform=x64", "/m", "/nologo", "/v:minimal"]
-        pe = out / "WhisperLoader" / "x64" / "Release" / d["file_name"]
+        pe = out / "x64" / "Release" / d["file_name"]
     else:
         if not shutil.which(args.cc):
             print(f"[!] {args.cc} not found: install the mingw-w64 cross compiler "

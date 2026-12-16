@@ -33,7 +33,7 @@ On Windows, step 3 is one of these:
 msbuild dist\calc\WhisperLoader.sln /p:Configuration=Release /p:Platform=x64
 ```
 
-from a Visual Studio developer command prompt, where `msbuild` is on the path. Or open `dist\calc\WhisperLoader.sln` in Visual Studio and build the `Release` / `x64` configuration. Either way the program then is `dist\calc\WhisperLoader\x64\Release\WhisperLoader.exe`.
+from a Visual Studio developer command prompt, where `msbuild` is on the path. Or open `dist\calc\WhisperLoader.sln` in Visual Studio and build the `Release` / `x64` configuration. Either way the program then is `dist\calc\x64\Release\WhisperLoader.exe`.
 
 4. Copy `dist/calc/WhisperLoader.exe` to a Windows machine and start it. The Calculator opens after a moment. A console window flashes a few times, and `WhisperLoader.log` appears next to the EXE.
 
