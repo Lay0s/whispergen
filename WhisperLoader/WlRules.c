@@ -480,23 +480,29 @@ BOOL WlFreshText(IN HMODULE hNtdll)
     }
 
     {
-        PBYTE       pLiveText   = (PBYTE)pRegion,
-                    pFreshText  = (PBYTE)pFresh + ((PBYTE)pRegion - (PBYTE)hNtdll);
         ULONG_PTR   ulFirst     = ((ULONG_PTR)pRegion) & ~(ULONG_PTR)(WL_PAGE_SIZE - 1),
                     ulEnd       = ((ULONG_PTR)pRegion + cbRegion + WL_PAGE_SIZE - 1) & ~(ULONG_PTR)(WL_PAGE_SIZE - 1),
                     ulPage1     = ((ULONG_PTR)scProtect.pSyscallInstAddress) & ~(ULONG_PTR)(WL_PAGE_SIZE - 1),
-                    ulPage2     = 0x00,
-                    ulIdx       = 0x00,
-                    ulDiff      = 0x00;
+                    ulPage2     = 0x00;
         PVOID       pGadget2    = WlSyscallOutsidePage(ulPage1);
 
         if (pGadget2)
             ulPage2 = (ULONG_PTR)pGadget2 & ~(ULONG_PTR)(WL_PAGE_SIZE - 1);
 
-        for (ulIdx = 0; ulIdx < cbRegion; ulIdx++)
-            ulDiff += (pLiveText[ulIdx] != pFreshText[ulIdx]) ? 1 : 0;
+#if WL_DEBUG
+        // How much of the live .text is patched at all, for the log: nothing of interest on a machine without hooks
+        {
+            PBYTE       pLiveText   = (PBYTE)pRegion,
+                        pFreshText  = (PBYTE)pFresh + ((PBYTE)pRegion - (PBYTE)hNtdll);
+            ULONG_PTR   ulIdx       = 0x00,
+                        ulDiff      = 0x00;
 
-        DBG("[i] Unhook: Live .text Differs From The On-Disk File In %lu Bytes", (ULONG)ulDiff);
+            for (ulIdx = 0; ulIdx < cbRegion; ulIdx++)
+                ulDiff += (pLiveText[ulIdx] != pFreshText[ulIdx]) ? 1 : 0;
+
+            DBG("[i] Unhook: Live .text Differs From The On-Disk File In %lu Bytes", (ULONG)ulDiff);
+        }
+#endif
 
         // Writable means not executable on x64, and each protection change is a syscall that runs an
         // instruction inside this very .text: the page holding that instruction has to stay executable while

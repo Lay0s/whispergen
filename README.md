@@ -27,11 +27,13 @@ python3 tools/whispergen.py --shellcode examples/calc.bin --out dist/calc --exe 
 make -C dist/calc                                                        # 3. build it
 ```
 
-On Windows, step 3 is:
+On Windows, step 3 is one of these:
 
 ```text
 msbuild dist\calc\WhisperLoader.sln /p:Configuration=Release /p:Platform=x64
 ```
+
+from a Visual Studio developer command prompt, where `msbuild` is on the path. Or open `dist\calc\WhisperLoader.sln` in Visual Studio and build the `Release` / `x64` configuration. Either way the program then is `dist\calc\WhisperLoader\x64\Release\WhisperLoader.exe`.
 
 4. Copy `dist/calc/WhisperLoader.exe` to a Windows machine and start it. The Calculator opens after a moment. A console window flashes a few times, and `WhisperLoader.log` appears next to the EXE.
 
@@ -39,7 +41,7 @@ msbuild dist\calc\WhisperLoader.sln /p:Configuration=Release /p:Platform=x64
 
 - Python 3.9 or newer. The tool uses only the standard library. On Windows its command is `python` or `py`; the commands below say `python3`.
 - To build on Linux: the mingw-w64 cross compiler and `make` (`sudo dnf install mingw64-gcc` on Fedora, `sudo apt install gcc-mingw-w64-x86-64` on Debian or Ubuntu).
-- To build on Windows: Visual Studio 2022 with the "Desktop development with C++" workload. The project uses toolset v143 and MASM.
+- To build on Windows: Visual Studio 2022 or newer with the "Desktop development with C++" workload, MASM included. The generated project names no toolset, so it builds with the one Visual Studio brings.
 - To run: 64-bit Windows 10 or 11.
 
 **What the quick start uses**
@@ -178,7 +180,8 @@ The tests cover the crypto self-test, the generated files (payload round trip, h
 
 ## Windows versions and limitations
 
-- Tested on Windows: builds made with mingw-w64 with the example payload, run in the logged-on session end to end on Windows 11 build 26300: the EXE form, the DLL form loaded by `rundll32.exe`, the EXE form with `--anti-parent --anti-sandbox --unhook-ntdll`, and `--preset hardened`. The generator itself also ran on Windows with Python 3.9 and 3.12 and wrote the same project as on Linux. The Visual Studio build has not been run on Windows yet.
+- Tested on Windows: builds made with mingw-w64 GCC 12 with the example payload, run in the logged-on session end to end on Windows 11 build 26300: the EXE form, the DLL form loaded by `rundll32.exe`, the EXE form with `--anti-parent --anti-sandbox --unhook-ntdll`, and `--preset hardened`. The generator itself also ran on Windows with Python 3.9 and 3.12 and wrote the same project as on Linux.
+- Not yet run on Windows: the Visual Studio build, and builds from GCC 16, the mingw-w64 compiler of current distributions. The sources compile with GCC 16; the Visual Studio build has not been completed yet.
 - The thread-pool structure offsets come from upstream, which verified them on Windows 10 1607 up to Windows 11 24H2 and an Insider build (see the upstream README for the list).
 - The payload's memory is read-execute while it runs. Shellcode that writes into its own code faults; there is no RWX fallback.
 - A new Windows build can change the internal structures declared in `InternalStructures.h`.
