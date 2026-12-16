@@ -659,7 +659,8 @@ class Outputs(ScratchDir):
         self.assertFalse((proj / "x64").exists())
         self.assertFalse((proj / "__pycache__").exists())
         text = self.read_vcxproj(out)
-        self.assertNotIn("<PlatformToolset>", text)                      # builds with the toolset of the installed Visual Studio
+        for version, toolset in (("18.0", "v145"), ("17.0", "v143")):     # the toolset of the Visual Studio in use
+            self.assertIn(f"'$(VisualStudioVersion)' == '{version}'\">{toolset}</PlatformToolset>", text)
         groups = dict(re.findall(r"<ItemDefinitionGroup Condition=\"'\$\(Configuration\)\|\$\(Platform\)'=='([^']+)'\">(.*?)</ItemDefinitionGroup>", text, re.S))
         self.assertIn("<GenerateDebugInformation>false</GenerateDebugInformation>", groups["Release|x64"])
         self.assertIn("<GenerateDebugInformation>true</GenerateDebugInformation>", groups["Debug|x64"])

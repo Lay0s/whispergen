@@ -41,7 +41,7 @@ from a Visual Studio developer command prompt, where `msbuild` is on the path. O
 
 - Python 3.9 or newer. The tool uses only the standard library. On Windows its command is `python` or `py`; the commands below say `python3`.
 - To build on Linux: the mingw-w64 cross compiler and `make` (`sudo dnf install mingw64-gcc` on Fedora, `sudo apt install gcc-mingw-w64-x86-64` on Debian or Ubuntu).
-- To build on Windows: Visual Studio 2022 or newer with the "Desktop development with C++" workload, MASM included. The generated project names no toolset, so it builds with the one Visual Studio brings.
+- To build on Windows: Visual Studio 2022 or newer with the "Desktop development with C++" workload, MASM included. The generated project uses the toolset of the Visual Studio in use.
 - To run: 64-bit Windows 10 or 11.
 
 **What the quick start uses**

@@ -619,6 +619,19 @@ def _replace_once(text: str, old: str, new: str) -> str:
     return text.replace(old, new)
 
 
+# Visual Studio version -> the platform toolset it brings. A project fixed on one toolset does not build on a
+# newer Visual Studio that has only its own, and one without a toolset asks for the v100 of Visual Studio 2010.
+TOOLSETS = (("18.0", "v145"), ("17.0", "v143"))
+
+
+def _toolsets(indent: str) -> str:
+    """The PlatformToolset elements of one configuration group: the toolset of the Visual Studio in use.
+    Any other version gets the last one named, and /p:PlatformToolset=... overrides everything."""
+    lines = [f"{indent}<PlatformToolset Condition=\"'$(PlatformToolset)' == '' and '$(VisualStudioVersion)' == '{version}'\">{toolset}</PlatformToolset>"
+             for version, toolset in TOOLSETS]
+    return "\n".join(lines + [f"{indent}<PlatformToolset Condition=\"'$(PlatformToolset)' == ''\">{TOOLSETS[-1][1]}</PlatformToolset>"])
+
+
 def patch_vcproj(text: str, exe_name: str, is_dll: bool, debug: bool) -> str:
     """Apply the build choices to a copy of WhisperLoader.vcxproj (x64 configurations only)."""
     m = re.search(r"<ItemDefinitionGroup Condition=\"'\$\(Configuration\)\|\$\(Platform\)'=='Release\|x64'\">.*?</ItemDefinitionGroup>", text, re.S)
@@ -637,9 +650,7 @@ def patch_vcproj(text: str, exe_name: str, is_dll: bool, debug: bool) -> str:
     anchor = "<PropertyGroup Condition=\"'$(Configuration)|$(Platform)'=='Release|x64'\" Label=\"Configuration\">"
     text = _replace_once(text, anchor, f"{anchor}\n    <TargetName>{exe_name}</TargetName>")
 
-    # No toolset is named: the project builds with the one Visual Studio brings (v143 in 2022, v145 in 2026).
-    # A project that names v143 fails to build on a newer Visual Studio that has only its own toolset.
-    text = re.sub(r"[ \t]*<PlatformToolset>[^<]*</PlatformToolset>\r?\n", "", text)
+    text = re.sub(r"([ \t]*)<PlatformToolset>[^<]*</PlatformToolset>", lambda m: _toolsets(m.group(1)), text)
     return text
 
 
