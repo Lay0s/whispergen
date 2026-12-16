@@ -625,6 +625,8 @@ class Outputs(ScratchDir):
         for src in sorted(p.name for p in (REPO / "WhisperLoader").iterdir() if p.suffix in (".c", ".S")):
             self.assertIn(src, srcs, src)                               # every template source feeds the build
         self.assertNotIn(",", srcs.split(",", 1)[1])                    # the addprefix name list is space separated
+        if not shutil.which("make"):
+            return text                                             # no make on this machine (a stock Windows): the dry runs need it
         r = subprocess.run(["make", "-n", "-C", str(out), "CC=true"], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn(link, r.stdout)
@@ -805,6 +807,7 @@ class Outputs(ScratchDir):
         self.assertEqual(code, 0)
         self.assertIn("absent", out)                                      # Rich marker was already removed
 
+    @unittest.skipIf(os.name == "nt", "the mingw-w64 path of --build; Windows builds with msbuild")
     def test_build_without_toolchain_exits_3(self):
         out = self.tmp / "proj"
         with mock.patch.object(wf.shutil, "which", return_value=None):
@@ -814,6 +817,7 @@ class Outputs(ScratchDir):
         self.assertIn(f"make -C {out}", err)
         self.assertTrue((out / "WhisperLoader" / "Generated.h").is_file())   # generation happened before the build step
 
+    @unittest.skipIf(os.name == "nt", "the mingw-w64 path of --build; Windows builds with msbuild")
     def test_build_runs_make_and_scrubs_the_pe(self):
         out = self.tmp / "proj"
         built = {}

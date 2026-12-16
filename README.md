@@ -37,7 +37,7 @@ msbuild dist\calc\WhisperLoader.sln /p:Configuration=Release /p:Platform=x64
 
 **Requirements**
 
-- Python 3.9 or newer. The tool uses only the standard library.
+- Python 3.9 or newer. The tool uses only the standard library. On Windows its command is `python` or `py`; the commands below say `python3`.
 - To build on Linux: the mingw-w64 cross compiler and `make` (`sudo dnf install mingw64-gcc` on Fedora, `sudo apt install gcc-mingw-w64-x86-64` on Debian or Ubuntu).
 - To build on Windows: Visual Studio 2022 with the "Desktop development with C++" workload. The project uses toolset v143 and MASM.
 - To run: 64-bit Windows 10 or 11.
@@ -171,14 +171,14 @@ A flag you pass yourself always wins over the preset. `--anti-vm` is off in both
 ## Tests
 
 ```text
-python3 -m unittest tests/test_whispergen.py
+python3 tests/test_whispergen.py
 ```
 
 The tests cover the crypto self-test, the generated files (payload round trip, hashes for every algorithm, stub layout), the command line and its error messages, both output formats, symbol renaming and the PE scrub. They also compile the C crypto and hashing code on the host and compare it with the generator; those checks need `gcc` and are skipped when it is missing. The example payload is assembled from its source and compared with the committed `.bin`; with the `unicorn` package installed it is emulated as well.
 
 ## Windows versions and limitations
 
-- Tested on Windows: builds made with mingw-w64 with the example payload, run in the logged-on session end to end on Windows 11 build 26300: the EXE form, the DLL form loaded by `rundll32.exe`, the EXE form with `--anti-parent --anti-sandbox --unhook-ntdll`, and `--preset hardened`. The Visual Studio build has not been run on Windows yet.
+- Tested on Windows: builds made with mingw-w64 with the example payload, run in the logged-on session end to end on Windows 11 build 26300: the EXE form, the DLL form loaded by `rundll32.exe`, the EXE form with `--anti-parent --anti-sandbox --unhook-ntdll`, and `--preset hardened`. The generator itself also ran on Windows with Python 3.9 and 3.12 and wrote the same project as on Linux. The Visual Studio build has not been run on Windows yet.
 - The thread-pool structure offsets come from upstream, which verified them on Windows 10 1607 up to Windows 11 24H2 and an Insider build (see the upstream README for the list).
 - The payload's memory is read-execute while it runs. Shellcode that writes into its own code faults; there is no RWX fallback.
 - A new Windows build can change the internal structures declared in `InternalStructures.h`.
