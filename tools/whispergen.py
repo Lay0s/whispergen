@@ -50,12 +50,12 @@ class ScrubError(Exception):
 # Banner (ANSI Shadow): 83 columns, WHISPER (53) + 3-column gap + GEN (27).
 
 BANNER = [
-    "██╗    ██╗██╗  ██╗██╗███████╗██████╗ ███████╗██████╗     ██████╗ ███████ ███╗   ██╗",
-    "██║    ██║██║  ██║██║██╔════╝██╔══██╗██╔════╝██╔══██╗   ██╔════╝ ██╔════ ████╗  ██║",
+    "██╗    ██╗██╗  ██╗██╗███████╗██████╗ ███████╗██████╗     ██████╗ ███████╗███╗   ██╗",
+    "██║    ██║██║  ██║██║██╔════╝██╔══██╗██╔════╝██╔══██╗   ██╔════╝ ██╔════╝████╗  ██║",
     "██║ █╗ ██║███████║██║███████╗██████╔╝█████╗  ██████╔╝   ██║  ███╗█████╗  ██╔██╗ ██║",
     "██║███╗██║██╔══██║██║╚════██║██╔═══╝ ██╔══╝  ██╔══██╗   ██║   ██║██╔══╝  ██║╚██╗██║",
-    "╚███╔███╔╝██║  ██║██║███████║██║     ███████╗██║  ██║   ╚██████╔╝███████ ██║ ╚████║",
-    " ╚══╝╚══╝ ╚═╝  ╚═╝╚═╝╚══════╝╚═╝     ╚══════╝╚═╝  ╚═╝    ╚═════╝ ╚══════ ╚═╝  ╚═══╝",
+    "╚███╔███╔╝██║  ██║██║███████║██║     ███████╗██║  ██║   ╚██████╔╝███████╗██║ ╚████║",
+    " ╚══╝╚══╝ ╚═╝  ╚═╝╚═╝╚══════╝╚═╝     ╚══════╝╚═╝  ╚═╝    ╚═════╝ ╚══════╝╚═╝  ╚═══╝",
 ]
 
 EPILOG = """\
@@ -74,10 +74,25 @@ own code region will fault; there is no RWX fallback.
 """
 
 
-def banner():
+def banner(color: bool = True) -> str:
     # Drop the GEN half on narrow terminals so the art never wraps; green -> cyan gradient per line.
     lines = BANNER if shutil.get_terminal_size().columns >= 85 else [line[:53].rstrip() for line in BANNER]
+    if not color:
+        return "\n".join(lines)
     return "\n".join(f"\x1b[38;2;0;{255 - 11 * i};{120 + 27 * i}m{line}\x1b[0m" for i, line in enumerate(lines))
+
+
+def color_ok(stream) -> bool:
+    """True when escape sequences reach the screen as colours. A classic Windows console window prints them as
+    text until a program switches their handling on, which is done here; False when that is not possible."""
+    if os.name != "nt":
+        return True
+    import ctypes
+    import msvcrt
+    kernel32, mode = ctypes.windll.kernel32, ctypes.c_uint32()
+    handle = msvcrt.get_osfhandle(stream.fileno())
+    return bool(kernel32.GetConsoleMode(handle, ctypes.byref(mode)) and
+                kernel32.SetConsoleMode(handle, mode.value | 0x0004))    # ENABLE_VIRTUAL_TERMINAL_PROCESSING
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -794,7 +809,7 @@ def split_list(text) -> list:
 
 def build_parser() -> argparse.ArgumentParser:
     if sys.stdout.isatty() and "NO_COLOR" not in os.environ:
-        desc = banner() + "\n\nGenerate a configured WhisperLoader project from a shellcode .bin."
+        desc = banner(color=color_ok(sys.stdout)) + "\n\nGenerate a configured WhisperLoader project from a shellcode .bin."
     else:
         desc = f"whispergen {__version__} - generate a configured WhisperLoader project from a shellcode .bin"
     p = argparse.ArgumentParser(prog="tools/whispergen.py", description=desc, epilog=EPILOG,

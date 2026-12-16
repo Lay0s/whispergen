@@ -1,5 +1,16 @@
 # whispergen
 
+```text
+██╗    ██╗██╗  ██╗██╗███████╗██████╗ ███████╗██████╗     ██████╗ ███████╗███╗   ██╗
+██║    ██║██║  ██║██║██╔════╝██╔══██╗██╔════╝██╔══██╗   ██╔════╝ ██╔════╝████╗  ██║
+██║ █╗ ██║███████║██║███████╗██████╔╝█████╗  ██████╔╝   ██║  ███╗█████╗  ██╔██╗ ██║
+██║███╗██║██╔══██║██║╚════██║██╔═══╝ ██╔══╝  ██╔══██╗   ██║   ██║██╔══╝  ██║╚██╗██║
+╚███╔███╔╝██║  ██║██║███████║██║     ███████╗██║  ██║   ╚██████╔╝███████╗██║ ╚████║
+ ╚══╝╚══╝ ╚═╝  ╚═╝╚═╝╚══════╝╚═╝     ╚══════╝╚═╝  ╚═╝    ╚═════╝ ╚══════╝╚═╝  ╚═══╝
+```
+
+`--help` prints this banner in a terminal, with a green to cyan gradient.
+
 `whispergen` is a build generator for [WhisperLoader](https://github.com/Maldev-Academy/WhisperLoader), a Windows x64 loader by Maldev Academy.
 
 You pick options on the command line. The tool writes a complete, buildable loader project - a DLL or an EXE - with those choices already built in, so each build can be made to look and behave differently.

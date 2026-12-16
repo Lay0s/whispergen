@@ -581,8 +581,9 @@ class Cli(ScratchDir):
     def test_banner(self):
         for line in wf.BANNER:
             self.assertEqual(len(line), 83)
-            self.assertEqual(line[53:56], "   ")                       # the gap between WHISPER and FORGE
+            self.assertEqual(line[53:56], "   ")                       # the gap between WHISPER and GEN
         with mock.patch.object(wf.shutil, "get_terminal_size", return_value=os.terminal_size((120, 30))):
+            self.assertEqual(wf.banner(color=False).split("\n"), wf.BANNER)   # for a console that prints escape codes as text
             lines = wf.banner().split("\n")
         self.assertEqual(lines[0], f"\x1b[38;2;0;255;120m{wf.BANNER[0]}\x1b[0m")
         self.assertEqual(lines[5], f"\x1b[38;2;0;200;255m{wf.BANNER[5]}\x1b[0m")
