@@ -621,6 +621,7 @@ class Outputs(ScratchDir):
         text = (out / "Makefile").read_text()
         self.assertIn(f"TARGET  := {name}", text)
         self.assertIn(link, text)
+        self.assertIn("-std=gnu17", text)                             # RunSyscall() is declared the pre-C23 way
         srcs = text.split("SRCS    :=")[1].split("\n")[0]
         for src in sorted(p.name for p in (REPO / "WhisperLoader").iterdir() if p.suffix in (".c", ".S")):
             self.assertIn(src, srcs, src)                               # every template source feeds the build

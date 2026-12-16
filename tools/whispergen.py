@@ -698,8 +698,9 @@ def render_makefile(d: dict) -> str:
 #   make                      (Linux with mingw64-gcc installed)      make CC=gcc    (msys2 mingw64 shell)
 #   -> {d['file_name']}          all Nt*/kernel32 imports are resolved at run time: nothing beyond the CRT is linked in
 # CC is set with '=' on purpose: make predefines CC = cc, so 'CC ?=' would silently build with the host compiler.
+# -std=gnu17: RunSyscall is declared with an empty parameter list, which C23 (the default from GCC 15 on) reads as no parameters.
 CC      = x86_64-w64-mingw32-gcc
-CFLAGS  ?= -O2 -Wall -Wno-unknown-pragmas -Wno-array-bounds -mrdrnd -fno-ident -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00
+CFLAGS  ?= -std=gnu17 -O2 -Wall -Wno-unknown-pragmas -Wno-array-bounds -mrdrnd -fno-ident -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00
 LDFLAGS ?=
 
 SRC     := WhisperLoader
