@@ -180,8 +180,8 @@ The tests cover the crypto self-test, the generated files (payload round trip, h
 
 ## Windows versions and limitations
 
-- Tested on Windows: builds made with mingw-w64 GCC 12 with the example payload, run in the logged-on session end to end on Windows 11 build 26300: the EXE form, the DLL form loaded by `rundll32.exe`, the EXE form with `--anti-parent --anti-sandbox --unhook-ntdll`, and `--preset hardened`. The generator itself also ran on Windows with Python 3.9 and 3.12 and wrote the same project as on Linux.
-- Not yet run on Windows: the Visual Studio build, and builds from GCC 16, the mingw-w64 compiler of current distributions. The sources compile with GCC 16; the Visual Studio build has not been completed yet.
+- Tested on Windows: builds made by the steps above, with mingw-w64 GCC 16 and with Visual Studio 2026, with the example payload, run in the logged-on session end to end on Windows 11 build 26300: the EXE form, the DLL form loaded by `rundll32.exe`, `--preset hardened`, and the EXE form with `--anti-parent --anti-sandbox --unhook-ntdll`.
+- Also run there: a build without `--shellcode` (its three roles run and nothing opens), and the generator itself under Python 3.9 and 3.12, which wrote the same project as on Linux.
 - The thread-pool structure offsets come from upstream, which verified them on Windows 10 1607 up to Windows 11 24H2 and an Insider build (see the upstream README for the list).
 - The payload's memory is read-execute while it runs. Shellcode that writes into its own code faults; there is no RWX fallback.
 - A new Windows build can change the internal structures declared in `InternalStructures.h`.
