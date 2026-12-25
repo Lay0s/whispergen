@@ -45,8 +45,8 @@ from a Visual Studio developer command prompt, where `msbuild` is on the path. O
 **What the quick start uses**
 
 - `examples/calc.bin`: the example payload. `--shellcode` takes any shellcode `.bin` in its place.
-- `--exe`: a console program (`WhisperLoader.exe`) instead of the default DLL.
-- `--debug`: the loader logs what it does, to `WhisperLoader.log` next to its own file, to a debugger such as DebugView, and to the console.
+- `--exe`: a console program (`WhisperLoader.exe`) instead of the default DLL. A console window appears whether or not the build logs.
+- `--debug`: the loader logs what it does, to `WhisperLoader.log` next to its own file, to a debugger such as DebugView, and to the console. Without `--debug` none of that is built in: no log file, no console text, nothing for a debugger.
 - `--interactive`: only desktop programs of the signed-in user are chosen as the target, so the Calculator opens on the visible desktop.
 - `--seed 42`: the same build every time. Omit it for a fresh one each run.
 
@@ -168,7 +168,7 @@ The two underlying techniques are described in the upstream projects: [WhisperHi
 | `--key HEX64` | The 32-byte payload key. Default: derived from `--seed`, else random |
 | `--hash-algo crc32\|djb2\|fnv1a\|jenkins\|random`, `--hash-seed HEX8` | How API and module names are hashed |
 | `--rename` | Rename every internal symbol per build (not with `--in-place`) |
-| `--debug` | Build with logging |
+| `--debug` | Build with logging. Without it the loader logs nothing: no file, no console text, nothing for a debugger |
 | `--no-stub-mutate`, `--no-wipe-headers` | Keep the fixed restore-stub layout, or the loader's own PE headers in memory |
 
 ## Presets

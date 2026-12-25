@@ -43,8 +43,9 @@ extern "C" {
 
 // ==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==
 
-// Debug output only in Debug builds, or in Release when the project was generated with --debug
-#if defined(_DEBUG) || WL_DEBUG
+// Debug output only when the project was generated with --debug: a build made without it logs nothing, whatever
+// the compiler's own Debug configuration says
+#if WL_DEBUG
 #define DBG(fmt, ...)       DbgWrite(GET_FILENAMEA(__FILE__), __LINE__, fmt, ##__VA_ARGS__)
 #else
 #define DBG(fmt, ...)       ((void)0)

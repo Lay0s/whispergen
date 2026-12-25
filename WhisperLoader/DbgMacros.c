@@ -5,7 +5,7 @@
 #define _CRT_SECURE_NO_WARNINGS // the log file is written with _snwprintf and _wopen, which MSVC refuses otherwise
 #include "Common.h"            // the PEB process parameters locate the log file (DbgMacros.h comes with it)
 
-#if defined(_DEBUG) || WL_DEBUG
+#if WL_DEBUG
 #include <stdio.h>
 #include <stdlib.h>
 #include <fcntl.h>
