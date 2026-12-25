@@ -9,11 +9,9 @@
  ╚══╝╚══╝ ╚═╝  ╚═╝╚═╝╚══════╝╚═╝     ╚══════╝╚═╝  ╚═╝    ╚═════╝ ╚══════╝╚═╝  ╚═══╝
 ```
 
-`--help` prints this banner in a terminal, with a green to cyan gradient.
+`whispergen` builds Windows x64 shellcode loaders. You hand it a shellcode file and choose the loader's properties on the command line; it writes a complete, buildable loader project, a DLL or an EXE, with those choices already built in, so each build can be made to look and behave differently.
 
-`whispergen` is a build generator for [WhisperLoader](https://github.com/Maldev-Academy/WhisperLoader), a Windows x64 loader by Maldev Academy.
-
-You pick options on the command line. The tool writes a complete, buildable loader project - a DLL or an EXE - with those choices already built in, so each build can be made to look and behave differently.
+The loader started from Maldev Academy's open-source [WhisperLoader](https://github.com/Maldev-Academy/WhisperLoader) and was reworked from there; the thread-pool technique at its core is theirs. See [License and credits](#license-and-credits).
 
 **The only shellcode in this repository is the example in `examples/`,** a small payload that opens the Windows Calculator. To embed your own, pass the file with `--shellcode`. A build made without `--shellcode` embeds a one-byte `ret` placeholder that does nothing.
 
@@ -51,6 +49,36 @@ from a Visual Studio developer command prompt, where `msbuild` is on the path. O
 - `--debug`: the loader logs what it does, to `WhisperLoader.log` next to its own file, to a debugger such as DebugView, and to the console.
 - `--interactive`: only desktop programs of the signed-in user are chosen as the target, so the Calculator opens on the visible desktop.
 - `--seed 42`: the same build every time. Omit it for a fresh one each run.
+
+## Checking that it works
+
+Go through this once before you rely on a build. All of it was run on Windows 11 build 26300.
+
+1. The tool checks itself. The last line must be `[+] selftest PASS`.
+
+   ```text
+   python3 tools/whispergen.py --selftest
+   ```
+
+2. Its tests pass. The last line must start with `OK`. Checks that need a compiler are skipped when none is installed.
+
+   ```text
+   python3 tests/test_whispergen.py
+   ```
+
+3. The quick start above builds without an error message.
+
+4. The program does its job. Double-click `WhisperLoader.exe` on a machine with 64-bit Windows 10 or 11 where a user is logged on. A console window flashes a few times, the Calculator opens after a few seconds, and `WhisperLoader.log` appears next to the EXE. In the log the three roles appear (`[+] Role: Grandparent`, `[+] Role: Writer`, `[+] Role: Flipper`), the last line is `[+] Flipper: Bye!`, and no line starts with `[!]`.
+
+   The program is unsigned, so Windows may first show "Windows protected your PC": choose "More info", then "Run anyway".
+
+5. The DLL form does the same. Generate it without `--exe`, then load it from a command prompt:
+
+   ```text
+   rundll32.exe "dist\calc\WhisperLoader.dll",Execute
+   ```
+
+6. With `--preset hardened` the same happens more slowly: each step waits a few seconds, so the Calculator takes about 20 seconds.
 
 ## What you get
 
@@ -190,5 +218,7 @@ The tests cover the crypto self-test, the generated files (payload round trip, h
 ## License and credits
 
 Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
+
+The loader in this repository began as WhisperLoader. Added and changed here: the generator, the encryption and hashing code, the environment checks and delays, the read-execute payload memory, the EXE form, and the options a build is configured with.
 
 WhisperLoader and its two underlying projects are by Maldev Academy: [WhisperHijack](https://github.com/Maldev-Academy/WhisperHijack) and [TpDirectCallbackHijack](https://github.com/Maldev-Academy/TpDirectCallbackHijack). The techniques were introduced by hasherezade ([Thread Name-Calling](https://research.checkpoint.com/2024/thread-name-calling-using-thread-name-for-offense/), Check Point Research) and Alon Leviev ([Pool Party](https://www.safebreach.com/blog/process-injection-using-windows-thread-pools/), SafeBreach Labs).
