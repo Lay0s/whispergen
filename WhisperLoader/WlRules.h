@@ -76,6 +76,7 @@ typedef struct _WL_SYSTEM_FIRMWARE_TABLE_INFORMATION
 #define WL_VIEW_SHARE                   1           // SECTION_INHERIT ViewShare
 #define WL_SEC_TEXT_NAME                (ULONG)('.' | ('t' << 8) | ('e' << 16) | ('x' << 24))   // ".text", built not stored
 #define WL_PAGE_SIZE                    0x1000      // x64 page size
+#define WL_DUPLICATE_CLOSE_SOURCE       0x00000001  // DUPLICATE_CLOSE_SOURCE: NtDuplicateObject closes the source handle
 
 // ==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==
 
@@ -85,7 +86,7 @@ extern "C" {
 
 PVOID   WlAllocLocal(IN SIZE_T cb);                       // page-granular zeroed RW memory, NULL on failure
 VOID    WlFreeLocal(IN PVOID p, IN SIZE_T cb);            // wipes cb bytes first, then releases
-UINT32  WlRand32(VOID);                                   // RDRAND (TSC fallback)
+UINT32  WlRand32(VOID);                                   // RDRAND where the processor has it (TSC fallback)
 ULONG   WlDelayMs(IN ULONG uMinMs, IN ULONG uMaxMs);      // uniform sleep, returns the ms requested
 ULONG   WlSleepJitter(VOID);                              // --sleep-base: one sleep of base..1.5 * base (0 when off)
 VOID    WlInitUnicodeString(OUT PUNICODE_STRING us, IN PCWSTR pwsz);
@@ -93,6 +94,7 @@ BOOL    WlQueryBasicInfo(OUT PWL_SYSTEM_BASIC_INFORMATION pInfo);
 BOOL    RunNtQuerySystemInformation(OUT PVOID* pp, IN SYSTEM_INFORMATION_CLASS cls);
 BOOL    WlHashInList(const UINT32 *pHashes, UINT32 uCount, UINT32 uHash);
 BOOL    WlNtPathToDosPath(IN PCWSTR pwszPath, OUT PWSTR pwszDos, IN ULONG cchMax);   // "\Device\HarddiskVolumeN\rest" -> "<drive>:\rest"
+PWSTR   WlImageBaseName(IN const UNICODE_STRING* pusImage, OUT PWSTR wzName, IN ULONG cchName);   // counted image name -> NUL-terminated file name
 BOOL    WlFreshText(IN HMODULE hNtdll);                 // --unhook-ntdll: fresh-copy .text over the mapped ntdll, fail-closed
 BOOL    WlGlobalRule(VOID);                               // the global rule: TRUE = run, FALSE = exit silently
 

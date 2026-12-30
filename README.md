@@ -48,7 +48,7 @@ from a Visual Studio developer command prompt, where `msbuild` is on the path. O
 - `--exe`: a console program (`WhisperLoader.exe`) instead of the default DLL. A console window appears whether or not the build logs.
 - `--debug`: the loader logs what it does, to `WhisperLoader.log` next to its own file, to a debugger such as DebugView, and to the console. Without `--debug` none of that is built in: no log file, no console text, nothing for a debugger.
 - `--interactive`: only desktop programs of the signed-in user are chosen as the target, so the Calculator opens on the visible desktop.
-- `--seed 42`: the same build every time. Omit it for a fresh one each run.
+- `--seed 42`: the same build every time. Omit it for a fresh one each run. The build key is derived from the seed too, so the key of a seeded build is no secret: fine for this example, not for a build that must keep its key closed (`--key` sets one of your own).
 
 ## Checking that it works
 
@@ -72,10 +72,12 @@ Go through this once before you rely on a build. All of it was run on Windows 11
 
    The program is unsigned, so Windows may first show "Windows protected your PC": choose "More info", then "Run anyway".
 
-5. The DLL form does the same. Generate it without `--exe`, then load it from a command prompt:
+5. The DLL form does the same. Generate it without `--exe` into another directory (the generator refuses to write into one that is not empty), then load it from a command prompt. `WhisperLoader.log` appears next to the DLL.
 
    ```text
-   rundll32.exe "dist\calc\WhisperLoader.dll",Execute
+   python3 tools/whispergen.py --shellcode examples/calc.bin --out dist/calc-dll --debug --interactive --seed 42
+   make -C dist/calc-dll
+   rundll32.exe "dist\calc-dll\WhisperLoader.dll",Execute
    ```
 
 6. With `--preset hardened` the same happens more slowly: each step waits a few seconds, so the Calculator takes about 20 seconds.
@@ -110,7 +112,7 @@ flowchart LR
 2. **Writer** places the payload into that process. The payload travels there as a thread's *name* (Thread Name-Calling), so the loader needs no `NtWriteVirtualMemory` and no write access to the process.
 3. **Flipper** switches the payload's memory from read-write to read-execute and wakes the thread pool so the payload runs. The thread's original callback is restored first, so the process carries on normally.
 
-By default the payload is AES-256-CBC encrypted inside the binary and decrypted only in the Writer. The loader finds API functions by hash and reaches the kernel through its own syscall stubs, so the binary imports nothing beyond the C runtime.
+By default the payload is AES-256-CBC encrypted inside the binary and decrypted only in the Writer. The loader finds API functions by hash and reaches the kernel through its own syscall stubs, so a build without `--debug` imports nothing beyond the C runtime; `--debug` adds one import, `OutputDebugStringA`.
 
 The two underlying techniques are described in the upstream projects: [WhisperHijack](https://github.com/Maldev-Academy/WhisperHijack) and [TpDirectCallbackHijack](https://github.com/Maldev-Academy/TpDirectCallbackHijack).
 
@@ -124,11 +126,11 @@ The two underlying techniques are described in the upstream projects: [WhisperHi
 |---|---|
 | `--shellcode FILE` | Shellcode `.bin` to embed. Omitted: a one-byte `ret` placeholder |
 | `--exe` | Build a console EXE instead of a DLL |
-| `--exports NAMES` | DLL export names, comma-separated. Each one runs the loader once (default `Execute`) |
+| `--exports NAMES` | DLL export names, comma-separated. Each one runs the loader once (default `Execute`). Each must be a C identifier that is neither a C keyword nor a `windows.h` macro |
 | `--no-encrypt` | Embed the shellcode as raw bytes instead of AES-256-CBC |
 | `-o DIR` | Output directory (default `dist/<name>`) |
-| `--in-place` | Write into this repository instead of a project copy |
-| `--build` | Also build, and scrub the PE (Rich header, timestamps, Debug directory) unless `--no-clean-pe` is given |
+| `--in-place` | Write into this repository instead of a project copy. The repository's own `.vcxproj` is left as it is, so Visual Studio still builds the EXE form |
+| `--build` | Also build, and scrub the PE (Rich header, timestamps, the Debug directory with the PDB path it points at) unless `--no-clean-pe` is given. A PE the scrub does not fully understand is left untouched and reported |
 | `--cc CC` | Compiler for `--build` on Linux (default `x86_64-w64-mingw32-gcc`) |
 | `--pe FILE` | Only scrub an already-built PE file |
 | `--exe-name NAME` | Output file name (default `WhisperLoader`) |
@@ -137,13 +139,13 @@ The two underlying techniques are described in the upstream projects: [WhisperHi
 
 | Flag | Effect |
 |---|---|
-| `--target LIST`, `--exclude LIST` | Image names to inject into, or never to inject into. A list needs `--no-context-key` |
+| `--target LIST`, `--exclude LIST` | Image names to inject into, or never to inject into. Several targets need `--no-context-key` (or `--no-encrypt`: there is no key to bind then) |
 | `--interactive` | Only desktop programs of the signed-in user: same session, no app container, medium integrity |
 | `--no-context-key` | Do not bind the payload key to the single `--target` name |
 | `--sleep-base MS` | Jittered sleeps before discovery, every 16 chunks and before the switch to read-execute |
 | `--sleep SEC[-SEC]` | Delay at start. A clock that barely moved aborts the run |
 | `--chunk-delay MS[-MS]`, `--flip-delay MS[-MS]` | Extra pauses between chunks, and before the switch to read-execute |
-| `--killdate DATE`, `--notbefore DATE` | Date window in `YYYY-MM-DD` |
+| `--killdate DATE`, `--notbefore DATE` | Date window in `YYYY-MM-DD`, in UTC days: the loader runs from the start of `--notbefore` until the end of `--killdate`. Each is optional |
 | `--os-build MIN[-MAX]` | Run only on these Windows build numbers |
 | `--timeout MS` | How long to wait for each chunk (default 5000) |
 | `--no-harden` | Start the child processes without the hardened mitigation policy |
@@ -155,19 +157,19 @@ The two underlying techniques are described in the upstream projects: [WhisperHi
 | Flag | Effect |
 |---|---|
 | `--anti-vm` | Exit on a VM: CPUID hypervisor bit, hypervisor vendor string, VM vendor strings in the SMBIOS tables |
-| `--anti-parent`, `--parent LIST` | Exit unless one of these programs started the loader (default `explorer.exe`) |
-| `--anti-sandbox` | Exit when a debugger is attached, when a known analysis tool is running, or when a `--min-*` floor is not met |
-| `--min-uptime`, `--min-cpus`, `--min-ram-gb`, `--min-disk-gb`, `--min-procs` | Floors for `--anti-sandbox`: 10 minutes, 2 CPUs, 4 GB, 60 GB, 25 processes by default |
-| `--unhook-ntdll` | Load a fresh copy of `ntdll.dll` from disk and restore its code before resolving anything |
+| `--anti-parent`, `--parent LIST` | Exit unless one of these programs started the loader (default `explorer.exe`; each name at most 63 characters). A parent that has already exited counts as unknown |
+| `--anti-sandbox` | Exit when a debugger is attached, when a known analysis tool is running, when the signed-in user name or computer name is one of a built-in list of sandbox names (`john`, `doe`, `sandbox`, `malware`, `analysis`, ...), or when a `--min-*` floor is not met. A check that cannot be performed counts as failed; only the disk size is skipped instead, when C: cannot be opened or queried |
+| `--min-uptime`, `--min-cpus`, `--min-ram-gb`, `--min-disk-gb`, `--min-procs` | Floors for `--anti-sandbox`: 10 minutes, 2 CPUs, 4 GB, 60 GB, 25 processes by default. RAM and disk size are compared strictly, in GiB: a machine sold as 4 GB reports a little under and fails the default, and a 64 GB disk holds 59.6 GiB and fails the default 60 |
+| `--unhook-ntdll` | Load a fresh copy of `ntdll.dll` from disk and restore its code, before any other API is resolved. The loader exits when the file on disk is not the same build as the mapped one (a pending update) |
 
 ### Static: what the binary looks like
 
 | Flag | Effect |
 |---|---|
-| `--seed N` | Make the whole build reproducible |
+| `--seed N` | Make the whole build reproducible. The build key is derived from it too: anyone who has the seed can rebuild the key. Give `--key` as well when a seeded build must keep its key closed |
 | `--key HEX64` | The 32-byte payload key. Default: derived from `--seed`, else random |
 | `--hash-algo crc32\|djb2\|fnv1a\|jenkins\|random`, `--hash-seed HEX8` | How API and module names are hashed |
-| `--rename` | Rename every internal symbol per build (not with `--in-place`) |
+| `--rename`, `--no-rename` | Rename every internal symbol per build (not with `--in-place`). `--no-rename` switches a preset's renaming off |
 | `--debug` | Build with logging. Without it the loader logs nothing: no file, no console text, nothing for a debugger |
 | `--no-stub-mutate`, `--no-wipe-headers` | Keep the fixed restore-stub layout, or the loader's own PE headers in memory |
 
@@ -204,7 +206,7 @@ A flag you pass yourself always wins over the preset. `--anti-vm` is off in both
 python3 tests/test_whispergen.py
 ```
 
-The tests cover the crypto self-test, the generated files (payload round trip, hashes for every algorithm, stub layout), the command line and its error messages, both output formats, symbol renaming and the PE scrub. They also compile the C crypto and hashing code on the host and compare it with the generator; those checks need `gcc` and are skipped when it is missing. The example payload is assembled from its source and compared with the committed `.bin`; with the `unicorn` package installed it is emulated as well.
+The tests cover the crypto self-test, the generated files (payload round trip, hashes for every algorithm, stub layout), the command line and its error messages, both output formats, symbol renaming and the PE scrub. They also compile the C crypto and hashing code on the host and compare it with the generator; those checks need `gcc` and are skipped when it is missing. One test reads the loader's sources: a raw syscall's arguments from the fifth on travel on the stack in whole 64-bit slots, so none of them may be a bare integer. The example payload is assembled from its source and compared with the committed `.bin`; with the `unicorn` package installed it is emulated as well.
 
 ## Windows versions and limitations
 
@@ -212,6 +214,11 @@ The tests cover the crypto self-test, the generated files (payload round trip, h
 - Also run there: a build without `--shellcode` (its three roles run and nothing opens), and the generator itself under Python 3.9 and 3.12, which wrote the same project as on Linux.
 - The thread-pool structure offsets come from upstream, which verified them on Windows 10 1607 up to Windows 11 24H2 and an Insider build (see the upstream README for the list).
 - The payload's memory is read-execute while it runs. Shellcode that writes into its own code faults; there is no RWX fallback.
+- Every successful run leaves its payload region (one 64 KB block, as a rule) inside the target process. A target that has received the payload once per candidate address has none of them left (18 of the 19 candidates are the same in every build); the kernel then places the region itself, and the log says so.
+- The payload's integrity is checked with a CRC-32, not a message authentication code. That catches a wrong key and random damage, not someone who edits the build.
+- The loader takes the first thread-pool factory and the first I/O completion port handle of the chosen process, as the upstream technique does. A program that owns several thread pools can be skipped, or not react to the trigger.
+- If the target thread stops running queued work while the payload is being placed, the loader gives up after `--timeout` milliseconds. It then releases what it placed, except a region that a still-queued copy could still be written into: that one is left in the target rather than risk a fault there.
+- The loader's own file has to sit on a drive letter and within 260 characters, or it cannot start its child processes.
 - A new Windows build can change the internal structures declared in `InternalStructures.h`.
 - 64-bit only.
 

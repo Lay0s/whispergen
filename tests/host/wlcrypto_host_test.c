@@ -125,6 +125,25 @@ int main(void)
         }
     }
 
+    /* WlBaseName16: the file name of a counted, NUL-free UTF-16 path */
+    {
+        static const uint16_t wszPlain[] = { 's', 'i', 'h', 'o', 's', 't', '.', 'e', 'x', 'e' };
+        static const uint16_t wszPath[] = { '\\', 'D', 'e', 'v', 'i', 'c', 'e', '\\', 'H', 'a', 'r', 'd', 'd', 'i', 's', 'k', 'V', 'o', 'l', 'u', 'm', 'e', '3',
+                                            '\\', 'e', 'x', 'p', 'l', 'o', 'r', 'e', 'r', '.', 'e', 'x', 'e' };
+        static const uint16_t wszTrail[] = { 'a', 'b', '\\' };
+        uint16_t wszOut[16];
+
+        Check(WlBaseName16(wszPlain, 10, wszOut, 16) == 10 && memcmp(wszOut, wszPlain, 10 * sizeof(uint16_t)) == 0 && wszOut[10] == 0,
+              "WlBaseName16: a name without a separator is the whole name");
+        Check(WlBaseName16(wszPath, sizeof(wszPath) / sizeof(wszPath[0]), wszOut, 16) == 12 &&
+                  memcmp(wszOut, wszPath + sizeof(wszPath) / sizeof(wszPath[0]) - 12, 12 * sizeof(uint16_t)) == 0 && wszOut[12] == 0,
+              "WlBaseName16: the part after the last separator");
+        Check(WlBaseName16(wszTrail, 3, wszOut, 16) == 0, "WlBaseName16: a trailing separator leaves no name");
+        Check(WlBaseName16(wszPlain, 10, wszOut, 10) == 0, "WlBaseName16: no room for the terminator");
+        Check(WlBaseName16(wszPlain, 10, wszOut, 11) == 10, "WlBaseName16: exactly fitting");
+        Check(WlBaseName16(NULL, 10, wszOut, 16) == 0 && WlBaseName16(wszPlain, 0, wszOut, 16) == 0, "WlBaseName16: nothing given");
+    }
+
     /* the generated build: decrypt, checksum, digest */
     {
         uint8_t *pPlain = (uint8_t *)malloc(sizeof(WL_T_ENC));

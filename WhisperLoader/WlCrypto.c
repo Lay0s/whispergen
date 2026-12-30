@@ -115,6 +115,7 @@ static void WlExpandKey(const uint8_t key[32], uint8_t rk[240])
         }
 
         for (j = 0; j < 4; j++) rk[i * 4 + j] = rk[(i - 8) * 4 + j] ^ t[j];
+        WlSecureZero(t, sizeof t);                           // a word of key material
     }
 }
 
@@ -265,6 +266,26 @@ typedef struct _WL_SHA256
     uint64_t total;
 } WL_SHA256;
 
+// The part of a counted UTF-16 path after the last separator, NUL terminated in dst: the whole string when it
+// has none. Returns its length, 0 when there is none (empty, or a trailing separator) or it does not fit.
+size_t WlBaseName16(const uint16_t *src, size_t cchSrc, uint16_t *dst, size_t cchDst)
+{
+    size_t u, cchBase;
+
+    if (!src || !dst || !cchSrc || !cchDst)
+        return 0;
+
+    for (u = cchSrc; u > 0 && src[u - 1] != 0x5C; u--);    // 0x5C = '\\'
+    cchBase = cchSrc - u;
+
+    if (!cchBase || cchBase >= cchDst)
+        return 0;
+
+    memcpy(dst, src + u, cchBase * sizeof(*dst));
+    dst[cchBase] = 0;
+    return cchBase;
+}
+
 static void WlSha256Block(WL_SHA256 *c, const uint8_t *p)
 {
     uint32_t w[64], a, b, cc, d, e, f, g, hh, t1, t2;
@@ -295,6 +316,7 @@ static void WlSha256Block(WL_SHA256 *c, const uint8_t *p)
 
     c->h[0] += a; c->h[1] += b; c->h[2] += cc; c->h[3] += d;
     c->h[4] += e; c->h[5] += f; c->h[6] += g; c->h[7] += hh;
+    WlSecureZero(w, sizeof w);                               // the first 16 words are the hashed input: key material
 }
 
 static void WlSha256Update(WL_SHA256 *c, const uint8_t *p, size_t n)

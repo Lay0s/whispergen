@@ -7,7 +7,7 @@
 
 #include <windows.h>
 
-// Located in ReadThroughGadgets.asm
+// Located in ReadGadgets.asm (MASM) and ReadGadgets.S (GAS)
 extern VOID SetGadget(IN ULONG_PTR uQwordGadget, IN ULONG_PTR uDwordGadget, IN ULONG_PTR uWordGadget);
 extern ULONG_PTR ReadQwordViaGadget(IN ULONG_PTR uPointer);
 extern ULONG_PTR ReadDwordViaGadget(IN ULONG_PTR uPointer);

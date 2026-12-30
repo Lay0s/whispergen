@@ -36,15 +36,37 @@ VOID WlFreeLocal(IN PVOID p, IN SIZE_T cb)
 // ==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==
 // Randomness / delays / strings
 
+static VOID WlCpuid(IN UINT32 uLeaf, OUT UINT32 r[4])
+{
+#if defined(_MSC_VER)
+    __cpuidex((INT *)r, (INT)uLeaf, 0);                    // <intrin.h>: EAX EBX ECX EDX
+#else
+    UINT32      a, b, c, d;                                 // the macro wants plain lvalues
+    __cpuid_count(uLeaf, 0, a, b, c, d);
+    r[0] = a;
+    r[1] = b;
+    r[2] = c;
+    r[3] = d;
+#endif
+}
+
+//
+// RDRAND where the processor has it (CPUID leaf 1, ECX bit 30: without it the instruction is #UD), retried a
+// bounded number of times because the entropy source can be busy; the timestamp counter otherwise.
+//
 UINT32 WlRand32(VOID)
 {
-    unsigned int    u       = 0;
-    INT             i       = 0;
+    UINT32  r[4]   = { 0 },
+            u      = 0;
+    INT     i      = 0;
 
-    // RDRAND can transiently fail if the entropy source is busy; retry a bounded number of times
-    for (i = 0; i < 10; i++)
+    WlCpuid(1, r);
+    if (r[2] & 0x40000000u)
     {
-        if (_rdrand32_step(&u)) return (UINT32)u;
+        for (i = 0; i < 10; i++)
+        {
+            if (_rdrand32_step(&u)) return u;
+        }
     }
 
     return (UINT32)__rdtsc();
@@ -57,7 +79,7 @@ ULONG WlDelayMs(IN ULONG uMinMs, IN ULONG uMaxMs)
 
     li.QuadPart = -(LONGLONG)uMs * 10000LL;
     INITIALIZE_SYSCALL(g_Syscalls.ntDelayExecution);
-    (VOID)INVOKE_SYSCALL(TRUE, &li);
+    (VOID)INVOKE_SYSCALL(FALSE, &li);                       // not alertable: no APC may cut the delay short
     return uMs;
 }
 
@@ -124,14 +146,17 @@ BOOL RunNtQuerySystemInformation(OUT PVOID* ppSystemInformation, IN SYSTEM_INFOR
         goto _END_OF_FUNC;
     }
 
+    if (!uBufferSize)
+        uBufferSize = 0x10000;                             // the dry run may not name a size
+
     if (!(pBuffer = WlAllocLocal(uBufferSize)))
     {
         DBG("[!] WlAllocLocal Failed");
         goto _END_OF_FUNC;
     }
 
-    // Keep growing the buffer until it fits (the query refills it, nothing to copy)
-    while (TRUE)
+    // Keep growing the buffer until it fits (the query refills it, nothing to copy); the growth is bounded
+    for (INT iAttempt = 0; ; iAttempt++)
     {
         INITIALIZE_SYSCALL(g_Syscalls.ntQuerySystemInformation);
         ntStatus = (NTSTATUS)INVOKE_SYSCALL(cls, pBuffer, uBufferSize, &uBufferSize);
@@ -139,6 +164,12 @@ BOOL RunNtQuerySystemInformation(OUT PVOID* ppSystemInformation, IN SYSTEM_INFOR
             break;
 
         WlFreeLocal(pBuffer, 0);
+        pBuffer = NULL;
+        if (iAttempt == 16 || uBufferSize > (ULONG_MAX >> 1))
+        {
+            DBG("[!] NtQuerySystemInformation: The Buffer Size Does Not Settle");
+            goto _END_OF_FUNC;
+        }
         uBufferSize *= 2;
         if (!(pBuffer = WlAllocLocal(uBufferSize)))
         {
@@ -178,6 +209,18 @@ BOOL WlHashInList(const UINT32 *pHashes, UINT32 uCount, UINT32 uHash)
 static WCHAR WlUpperW(IN WCHAR w)
 {
     return (w >= L'a' && w <= L'z') ? (WCHAR)(w - 0x20) : w;
+}
+
+//
+// The file name of a counted image name (SYSTEM_PROCESS_INFORMATION.ImageName: Length in bytes, possibly a
+// whole path, not necessarily NUL-terminated), copied into wzName and NUL terminated. NULL when there is
+// none or it does not fit.
+//
+PWSTR WlImageBaseName(IN const UNICODE_STRING* pusImage, OUT PWSTR wzName, IN ULONG cchName)
+{
+    size_t  cchBase  = WlBaseName16((const uint16_t *)pusImage->Buffer, pusImage->Length / sizeof(WCHAR), (uint16_t *)wzName, cchName);
+
+    return cchBase ? wzName : NULL;
 }
 
 //
@@ -237,6 +280,10 @@ BOOL WlNtPathToDosPath(IN PCWSTR pwszPath, OUT PWSTR pwszDos, IN ULONG cchMax)
                 if (WlUpperW(pwszPath[u]) != wzTarget[u])
                     goto _NEXT_DRIVE;
             }
+
+            // ... and it ends at a separator: \Device\HarddiskVolume1 is not the volume of \Device\HarddiskVolume12\...
+            if (cchPath != cchTarget && pwszPath[cchTarget] != L'\\')
+                goto _NEXT_DRIVE;
 
             if (cchPath - cchTarget + 3 > cchMax)
                 return FALSE;
@@ -376,7 +423,8 @@ BOOL WlFreshText(IN HMODULE hNtdll)
                             pRegion          = NULL;
     SIZE_T                  cbView           = 0,
                             cbRegion         = 0;
-    PIMAGE_NT_HEADERS       pNtHeaders       = NULL;
+    PIMAGE_NT_HEADERS       pLiveHeaders     = NULL,
+                            pNtHeaders       = NULL;
     PIMAGE_SECTION_HEADER   pSection         = NULL;
     ULONG                   uIndex           = 0,
                             uOldProtect      = 0;
@@ -424,7 +472,7 @@ BOOL WlFreshText(IN HMODULE hNtdll)
     INITIALIZE_SYSCALL(scFile);
     ntStatus = (NTSTATUS)INVOKE_SYSCALL(&hFile, (ULONG_PTR)(FILE_READ_DATA | SYNCHRONIZE), &oa, &IoStatusBlock, NULL,
                                         FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_OPEN,
-                                        WL_FILE_NON_DIRECTORY_FILE | WL_FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0);
+                                        WL_FILE_NON_DIRECTORY_FILE | WL_FILE_SYNCHRONOUS_IO_NONALERT, NULL, (ULONG_PTR)0);
     if (!NT_SUCCESS(ntStatus))
     {
         DBG("[!] Unhook: NtCreateFile Failed With Error: 0x%.8X", (UINT)(ntStatus));
@@ -459,11 +507,23 @@ BOOL WlFreshText(IN HMODULE hNtdll)
         goto _END_OF_FUNC;
     }
 
-    // Same file, same section layout: take .text from the headers of the fresh copy and apply it to the live image
-    pNtHeaders = (PIMAGE_NT_HEADERS)((PBYTE)pFresh + ((PIMAGE_DOS_HEADER)pFresh)->e_lfanew);
-    pSection   = IMAGE_FIRST_SECTION(pNtHeaders);
+    // The range to restore is the .text of the live image, read from its own headers. The file on disk is only
+    // usable when it is the same build (same timestamp, checksum and image size): after a pending update it is a
+    // different file, and its bytes would not belong under the mapped one.
+    pLiveHeaders = (PIMAGE_NT_HEADERS)((PBYTE)hNtdll + ((PIMAGE_DOS_HEADER)hNtdll)->e_lfanew);
+    pNtHeaders   = (PIMAGE_NT_HEADERS)((PBYTE)pFresh + ((PIMAGE_DOS_HEADER)pFresh)->e_lfanew);
 
-    for (uIndex = 0; uIndex < pNtHeaders->FileHeader.NumberOfSections; uIndex++)
+    if (pLiveHeaders->FileHeader.TimeDateStamp != pNtHeaders->FileHeader.TimeDateStamp ||
+        pLiveHeaders->OptionalHeader.CheckSum      != pNtHeaders->OptionalHeader.CheckSum      ||
+        pLiveHeaders->OptionalHeader.SizeOfImage   != pNtHeaders->OptionalHeader.SizeOfImage)
+    {
+        DBG("[!] Unhook: ntdll.dll On Disk Is Not The Mapped Build");
+        goto _END_OF_FUNC;
+    }
+
+    pSection = IMAGE_FIRST_SECTION(pLiveHeaders);
+
+    for (uIndex = 0; uIndex < pLiveHeaders->FileHeader.NumberOfSections; uIndex++)
     {
         if (*(ULONG *)pSection[uIndex].Name != WL_SEC_TEXT_NAME)
             continue;
@@ -569,20 +629,6 @@ static BOOL WlQueryTimeOfDay(OUT PWL_SYSTEM_TIMEOFDAY_INFORMATION pInfo)
 #endif
 
 #if WL_NO_VM
-static VOID WlCpuid(IN UINT32 uLeaf, OUT UINT32 r[4])
-{
-#if defined(_MSC_VER)
-    __cpuidex((INT *)r, (INT)uLeaf, 0);                    // <intrin.h>: EAX EBX ECX EDX
-#else
-    UINT32      a, b, c, d;                                 // the macro wants plain lvalues
-    __cpuid_count(uLeaf, 0, a, b, c, d);
-    r[0] = a;
-    r[1] = b;
-    r[2] = c;
-    r[3] = d;
-#endif
-}
-
 //
 // CPUID: hypervisor present bit (leaf 1, ECX bit 31) and the hypervisor vendor string (leaf 0x40000000, EBX ECX EDX).
 // The vendor is compared through its CRC, so no vendor name exists in the binary.
@@ -615,7 +661,6 @@ static BOOL WlCheckParent(VOID)
     PSYSTEM_PROCESS_INFORMATION pProc           = NULL;
     HANDLE                      hParent         = NULL;
     WCHAR                       wzName[64]      = { 0 };
-    USHORT                      cchName         = 0;
     NTSTATUS                    ntStatus;
     BOOL                        bResult         = FALSE;
 
@@ -634,14 +679,10 @@ static BOOL WlCheckParent(VOID)
     pProc = (PSYSTEM_PROCESS_INFORMATION)pInfo;
     while (TRUE)
     {
-        // ImageName is the bare exe name, counted, not necessarily NUL-terminated: copy it out before hashing
-        if (pProc->UniqueProcessId == hParent && pProc->ImageName.Buffer && pProc->ImageName.Length)
+        // ImageName is counted, not necessarily NUL-terminated, and can be a whole path: the file name alone is hashed
+        if (pProc->UniqueProcessId == hParent &&
+            WlImageBaseName(&pProc->ImageName, wzName, ARRAYSIZE(wzName)))
         {
-            cchName = pProc->ImageName.Length / sizeof(WCHAR);
-            if (cchName >= ARRAYSIZE(wzName)) cchName = ARRAYSIZE(wzName) - 1;
-
-            memcpy(wzName, pProc->ImageName.Buffer, cchName * sizeof(WCHAR));
-            wzName[cchName] = L'\0';
             bResult = WlHashInList(WL_PARENT_HASHES, WL_PARENT_COUNT, HashIStringW(wzName)) ? TRUE : FALSE;
             break;
         }
@@ -667,12 +708,22 @@ BOOL WlGlobalRule(VOID)
         ULONGLONG                       ullT0 = 0, ullT1 = 0;
         ULONG                           uMs  = 0;
 
-        if (WlQueryTimeOfDay(&Tdi)) ullT0 = (ULONGLONG)Tdi.CurrentTime.QuadPart;
+        if (!WlQueryTimeOfDay(&Tdi))
+        {
+            DBG("[!] Rule Failed: Clock Query");
+            return FALSE;
+        }
+        ullT0 = (ULONGLONG)Tdi.CurrentTime.QuadPart;
         uMs = WlDelayMs(WL_SLEEP_MS_MIN, WL_SLEEP_MS_MAX);
-        if (WlQueryTimeOfDay(&Tdi)) ullT1 = (ULONGLONG)Tdi.CurrentTime.QuadPart;
+        if (!WlQueryTimeOfDay(&Tdi))
+        {
+            DBG("[!] Rule Failed: Clock Query");
+            return FALSE;
+        }
+        ullT1 = (ULONGLONG)Tdi.CurrentTime.QuadPart;
 
         // shortcut: sub-100 ms sleeps sit below the system-clock update granularity, so only longer ones are checked
-        if (ullT1 && uMs >= 100 && (ullT1 - ullT0) < (ULONGLONG)uMs * 3 / 4 * 10000)
+        if (uMs >= 100 && (ullT1 - ullT0) < (ULONGLONG)uMs * 3 / 4 * 10000)
         {
             DBG("[!] Rule Failed: Sleep Accelerated");
             return FALSE;
@@ -707,7 +758,7 @@ BOOL WlGlobalRule(VOID)
             if (NT_SUCCESS(ntStatus))
             {
                 WlXorMask(szVendors, g_WlVmVendors, sizeof(szVendors), WL_STR_MASK);
-                while (*p && !bVm)
+                while (p < szVendors + sizeof(szVendors) && *p && !bVm)      // the list ends with one NUL: stay inside the array
                 {
                     SIZE_T cb = strlen((const char *)p);
                     bVm = WlContainsI(pFw->TableBuffer, pFw->TableBufferLength, p, cb) ? TRUE : FALSE;
@@ -740,7 +791,8 @@ BOOL WlGlobalRule(VOID)
 #if WL_SANDBOX_CHECKS
     {
         DWORD                                       dw              = 0;
-        HANDLE                                      hDbgObject      = NULL;
+        HANDLE                                      hDbgObject      = NULL,
+                                                    hDebugPort      = NULL;
         NTSTATUS                                    ntStatus;
         ULONG                                       uRet;
         WL_ALIGN(16) CONTEXT                       Ctx             = { 0 };
@@ -768,12 +820,12 @@ BOOL WlGlobalRule(VOID)
             return FALSE;
         }
 
-        // c. ProcessDebugPort
+        // c. ProcessDebugPort: the answer is a HANDLE (8 bytes); a refused query counts as debugged
         INITIALIZE_SYSCALL(g_Syscalls.ntQueryInformationProcess);
-        ntStatus = (NTSTATUS)INVOKE_SYSCALL(NtCurrentProcess(), (ULONG_PTR)ProcessDebugPort, &dw, sizeof(dw), NULL);
-        if (NT_SUCCESS(ntStatus) && dw != 0)
+        ntStatus = (NTSTATUS)INVOKE_SYSCALL(NtCurrentProcess(), (ULONG_PTR)ProcessDebugPort, &hDebugPort, sizeof(hDebugPort), NULL);
+        if (!NT_SUCCESS(ntStatus) || hDebugPort)
         {
-            DBG("[!] Rule Failed: ProcessDebugPort");
+            DBG("[!] Rule Failed: ProcessDebugPort (0x%.8X)", (UINT)(ntStatus));
             return FALSE;
         }
 
@@ -805,7 +857,7 @@ BOOL WlGlobalRule(VOID)
         Ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
         INITIALIZE_SYSCALL(g_Syscalls.ntGetContextThread);
         ntStatus = (NTSTATUS)INVOKE_SYSCALL(NtCurrentThread(), &Ctx);
-        if (NT_SUCCESS(ntStatus) && (Ctx.Dr0 | Ctx.Dr1 | Ctx.Dr2 | Ctx.Dr3 | Ctx.Dr7))
+        if (!NT_SUCCESS(ntStatus) || (Ctx.Dr0 | Ctx.Dr1 | Ctx.Dr2 | Ctx.Dr3 | Ctx.Dr7))
         {
             DBG("[!] Rule Failed: Hardware Breakpoints");
             return FALSE;
@@ -814,14 +866,14 @@ BOOL WlGlobalRule(VOID)
         // g. Kernel debugger
         INITIALIZE_SYSCALL(g_Syscalls.ntQuerySystemInformation);
         ntStatus = (NTSTATUS)INVOKE_SYSCALL(SystemKernelDebuggerInformation, &Kd, (ULONG_PTR)sizeof(Kd), &uRet);
-        if (NT_SUCCESS(ntStatus) && (Kd.KernelDebuggerEnabled || !Kd.KernelDebuggerNotPresent))
+        if (!NT_SUCCESS(ntStatus) || Kd.KernelDebuggerEnabled || !Kd.KernelDebuggerNotPresent)
         {
             DBG("[!] Rule Failed: Kernel Debugger");
             return FALSE;
         }
 
         // h. Uptime floor
-        if (WlQueryTimeOfDay(&Tdi) &&
+        if (!WlQueryTimeOfDay(&Tdi) ||
             (ULONGLONG)(Tdi.CurrentTime.QuadPart - Tdi.BootTime.QuadPart) < (ULONGLONG)WL_MIN_UPTIME_MIN * 60 * 10000000ULL)
         {
             DBG("[!] Rule Failed: Uptime");
@@ -829,33 +881,34 @@ BOOL WlGlobalRule(VOID)
         }
 
         // i. Physical memory floor (with the processor count)
-        if (WlQueryBasicInfo(&BasicInfo))
+        if (!WlQueryBasicInfo(&BasicInfo) ||
+            BasicInfo.NumberOfProcessors < WL_MIN_CPUS ||
+            (ULONGLONG)BasicInfo.NumberOfPhysicalPages * BasicInfo.PageSize < ((ULONGLONG)WL_MIN_RAM_GB << 30))
         {
-            if (BasicInfo.NumberOfProcessors < WL_MIN_CPUS ||
-                (ULONGLONG)BasicInfo.NumberOfPhysicalPages * BasicInfo.PageSize < ((ULONGLONG)WL_MIN_RAM_GB << 30))
-            {
-                DBG("[!] Rule Failed: CPU/RAM");
-                return FALSE;
-            }
+            DBG("[!] Rule Failed: CPU/RAM");
+            return FALSE;
         }
 
         // j. Process count floor
-        if (RunNtQuerySystemInformation(&pInfo, SystemProcessInformation))
+        if (!RunNtQuerySystemInformation(&pInfo, SystemProcessInformation))
         {
-            pProc = (PSYSTEM_PROCESS_INFORMATION)pInfo;
-            while (TRUE)
-            {
-                uProcessCount++;
-                if (!pProc->NextEntryOffset) break;
-                pProc = (PSYSTEM_PROCESS_INFORMATION)((PBYTE)pProc + pProc->NextEntryOffset);
-            }
-            WlFreeLocal(pInfo, 0);
+            DBG("[!] Rule Failed: Process List Query");
+            return FALSE;
+        }
 
-            if (uProcessCount < WL_MIN_PROCESS_COUNT)
-            {
-                DBG("[!] Rule Failed: Process Count");
-                return FALSE;
-            }
+        pProc = (PSYSTEM_PROCESS_INFORMATION)pInfo;
+        while (TRUE)
+        {
+            uProcessCount++;
+            if (!pProc->NextEntryOffset) break;
+            pProc = (PSYSTEM_PROCESS_INFORMATION)((PBYTE)pProc + pProc->NextEntryOffset);
+        }
+        WlFreeLocal(pInfo, 0);
+
+        if (uProcessCount < WL_MIN_PROCESS_COUNT)
+        {
+            DBG("[!] Rule Failed: Process Count");
+            return FALSE;
         }
 
         // k. Total size of C: (skipped when the volume cannot be queried)
@@ -869,7 +922,7 @@ BOOL WlGlobalRule(VOID)
         if (NT_SUCCESS(ntStatus))
         {
             INITIALIZE_SYSCALL(g_Syscalls.ntQueryVolumeInformationFile);
-            ntStatus = (NTSTATUS)INVOKE_SYSCALL(hDir, &IoStatusBlock, &FsSize, sizeof(FsSize), 7 /* FileFsSizeInformation */);
+            ntStatus = (NTSTATUS)INVOKE_SYSCALL(hDir, &IoStatusBlock, &FsSize, sizeof(FsSize), (ULONG_PTR)7 /* FileFsSizeInformation */);
 
             INITIALIZE_SYSCALL(g_Syscalls.ntClose);
             (VOID)INVOKE_SYSCALL(hDir);
@@ -915,7 +968,12 @@ BOOL WlGlobalRule(VOID)
     {
         WL_SYSTEM_TIMEOFDAY_INFORMATION Tdi = { 0 };
 
-        if (WlQueryTimeOfDay(&Tdi))
+        if (!WlQueryTimeOfDay(&Tdi))
+        {
+            DBG("[!] Rule Failed: Clock Query");
+            return FALSE;
+        }
+
         {
             ULONGLONG ullNow = (ULONGLONG)Tdi.CurrentTime.QuadPart;
 

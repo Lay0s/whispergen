@@ -13,92 +13,44 @@
 #include <sys/stat.h>
 #include <wchar.h>
 
-// Copy a counted UTF-16 string into a NUL-terminated buffer; FALSE when it does not fit.
-static BOOL WlCopyW(OUT PWSTR pwszDst, IN ULONG cchDst, IN PCWSTR pwszSrc, IN USHORT cchSrc)
+//
+// Base of the module this code is linked into (the EXE, or the DLL however a host loaded it): the loader
+// entry whose address range holds this function.
+//
+static HMODULE WlSelfModuleBase(VOID)
 {
-    if (!cchDst || !pwszSrc || cchSrc >= cchDst)
-        return FALSE;
+    PPEB        pPeb    = NtCurrentPeb();
+    PLIST_ENTRY pLink   = NULL;
+    ULONG_PTR   uSelf   = (ULONG_PTR)&WlSelfModuleBase;
 
-    memcpy(pwszDst, pwszSrc, cchSrc * sizeof(WCHAR));
-    pwszDst[cchSrc] = L'\0';
-    return TRUE;
+    if (!pPeb || !pPeb->Ldr)
+        return NULL;
+
+    for (pLink = pPeb->Ldr->InLoadOrderModuleList.Flink; pLink != &pPeb->Ldr->InLoadOrderModuleList; pLink = pLink->Flink)
+    {
+        PLDR_DATA_TABLE_ENTRY   pEntry = CONTAINING_RECORD(pLink, LDR_DATA_TABLE_ENTRY, InLoadOrderLinks);
+        ULONG_PTR               uBase  = (ULONG_PTR)pEntry->DllBase;
+
+        if (uSelf >= uBase && uSelf < uBase + pEntry->SizeOfImage)
+            return (HMODULE)uBase;
+    }
+
+    return NULL;
 }
 
 //
-// Where the log lives: next to the loader's own image, independent of the working directory ("Run as
-// administrator" starts in System32). The EXE takes its directory from ImagePathName; the DLL form takes the
-// directory of the DLL named on the host's command line, anchored at the current directory when it is relative.
+// Where the log lives: next to the loader's own image, whatever way it was loaded (EXE, rundll32, a host's
+// LoadLibrary), independent of the working directory ("Run as administrator" starts in System32).
 // FALSE: the caller falls back to the working directory, then to %TEMP%.
 //
 static BOOL WlDebugLogPath(OUT PWSTR pwszLog, IN ULONG cchLog)
 {
-    PRTL_USER_PROCESS_PARAMETERS  pParams           = NtCurrentPeb()->ProcessParameters;
-    WCHAR                         wzImage[MAX_PATH] = { 0 };
-    PWSTR                         pwszEnd           = NULL;
+    HMODULE hSelf             = WlSelfModuleBase();
+    WCHAR   wzImage[MAX_PATH] = { 0 };
+    PWSTR   pwszEnd           = NULL;
 
-    if (!pParams || !cchLog)
+    if (!cchLog || !hSelf || !GetModuleInfoFromHandle(hSelf, NULL, wzImage))
         return FALSE;
-
-#if WL_IS_DLL
-    {
-        // "<host>.exe" "<dir>\name.dll,Export" [argument]: the DLL is the token that ends in ".dll"
-        PCWSTR  pwszCmd    = pParams->CommandLine.Buffer;
-        USHORT  cchCmd     = pParams->CommandLine.Length / sizeof(WCHAR);
-        USHORT  cch        = 0;
-        USHORT  i          = 0;
-        USHORT  cchStart   = 0;
-        USHORT  cchDll     = 0;
-        BOOL    bFound     = FALSE;
-        BOOL    bAbsolute  = FALSE;
-
-        for (i = 0; pwszCmd && i + 4 <= cchCmd; i++)
-        {
-            if ((pwszCmd[i] | 0x20) == L'.' && (pwszCmd[i + 1] | 0x20) == L'd' &&
-                (pwszCmd[i + 2] | 0x20) == L'l' && (pwszCmd[i + 3] | 0x20) == L'l')
-            {
-                bFound = TRUE;
-                break;
-            }
-        }
-
-        if (!bFound)
-            return FALSE;
-
-        cchDll = (USHORT)(i + 4);
-        for (cchStart = i; cchStart > 0 && pwszCmd[cchStart - 1] != L'"' && pwszCmd[cchStart - 1] != L' '; cchStart--);
-        cchDll = (USHORT)(cchDll - cchStart);
-
-        for (i = 0; i < cchDll; i++)
-        {
-            if (pwszCmd[cchStart + i] == L':')
-            {
-                bAbsolute = TRUE;
-                break;
-            }
-        }
-
-        // A relative DLL path means "relative to the current directory"
-        if (!bAbsolute &&
-            !WlCopyW(wzImage, ARRAYSIZE(wzImage), pParams->CurrentDirectory.DosPath.Buffer,
-                     pParams->CurrentDirectory.DosPath.Length / sizeof(WCHAR)))
-        {
-            return FALSE;
-        }
-
-        cch = (USHORT)wcslen(wzImage);
-        if (cch && cch + 1 + cchDll >= ARRAYSIZE(wzImage))
-            return FALSE;
-
-        if (cch)
-            wzImage[cch++] = L'\\';
-
-        if (!WlCopyW(wzImage + cch, (ULONG)(ARRAYSIZE(wzImage) - cch), pwszCmd + cchStart, cchDll))
-            return FALSE;
-    }
-#else
-    if (!WlCopyW(wzImage, ARRAYSIZE(wzImage), pParams->ImagePathName.Buffer, pParams->ImagePathName.Length / sizeof(WCHAR)))
-        return FALSE;
-#endif
 
     pwszEnd = wcsrchr(wzImage, L'\\');
     if (!pwszEnd)
@@ -158,13 +110,13 @@ VOID DbgWrite(LPCSTR pszFile, INT nLine, LPCSTR pszFmt, ...)
     n = vsnprintf(szBuffer, BUFFER_SIZE_2048 - 64, pszFmt, VaArgs);
     va_end(VaArgs);
 
-    // Formatting failed
-    if (n < 0)
-        return;
-
-    // Message was truncated: clamp to what vsnprintf wrote (it returns the length that would have been needed)
-    if (n > BUFFER_SIZE_2048 - 64 - 1)
+    // msvcrt's vsnprintf reports a truncated message with -1 instead of the length that would have been needed:
+    // keep what it wrote (at most the whole space) rather than drop the line
+    if (n < 0 || n > BUFFER_SIZE_2048 - 64 - 1)
+    {
         n = BUFFER_SIZE_2048 - 64 - 1;
+        szBuffer[n] = '\0';
+    }
 
     // Append file and line tag
     snprintf(szBuffer + n, BUFFER_SIZE_2048 - n, "     [%s:%d]\n", pszFile, nLine);

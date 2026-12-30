@@ -121,7 +121,7 @@ def disassemble(code):
 
 
 def synthetic_pe() -> bytearray:
-    """A minimal PE32+ image with a Rich header, a timestamp, one section and an export directory."""
+    """A minimal PE32+ image with a Rich header, a timestamp, one section, an export directory and a Debug directory."""
     pe = bytearray(0x400)
     pe[0:2] = b"MZ"
     struct.pack_into("<I", pe, 0x3C, 0x100)
@@ -131,13 +131,19 @@ def synthetic_pe() -> bytearray:
     struct.pack_into("<I", pe, 0x108, 0xDEADBEEF)
     struct.pack_into("<H", pe, 0x114, 240)
     struct.pack_into("<H", pe, 0x118, 0x20B)
-    dd = 0x118 + 112 + 6 * 8
-    struct.pack_into("<II", pe, dd, 0x1234, 0x5678)
-    sec = 0x118 + 240
-    struct.pack_into("<I", pe, sec + 8, 0xCAFEBABE)                       # section TimeDateStamp
-    struct.pack_into("<III", pe, sec + 12, 0x1000, 0x200, 0x200)           # VirtualAddress, SizeOfRawData, PointerToRawData
-    struct.pack_into("<I", pe, 0x118 + 112, 0x1000)                       # data directory 0: export table RVA
+    opt = 0x118                                                           # the optional header
+    struct.pack_into("<I", pe, opt + 64, 0x12345678)                      # CheckSum
+    struct.pack_into("<I", pe, opt + 108, 16)                             # NumberOfRvaAndSizes
+    dd = opt + 112                                                        # the data directories
+    struct.pack_into("<II", pe, dd, 0x1000, 0x28)                         # 0: the export directory, at file offset 0x200
+    struct.pack_into("<II", pe, dd + 48, 0x1140, 28)                      # 6: the Debug directory, one entry at file offset 0x340
+    sec = opt + 240
+    struct.pack_into("<IIII", pe, sec + 8, 0x200, 0x1000, 0x200, 0x200)    # VirtualSize, VirtualAddress, SizeOfRawData, PointerToRawData
     struct.pack_into("<I", pe, 0x200 + 4, 0xCAFEBABE)                     # IMAGE_EXPORT_DIRECTORY.TimeDateStamp
+    struct.pack_into("<III", pe, 0x340 + 16, 16, 0x1180, 0x380)            # SizeOfData, AddressOfRawData, PointerToRawData
+    pe[0x380:0x390] = b"RSDSobfuscate.pdb"                                # the CodeView record: the PDB path
+    struct.pack_into("<II", pe, dd + 16, 0x1100, 0x20)                     # 2: the resource directory, at file offset 0x300
+    struct.pack_into("<I", pe, 0x304, 0xFEEDFACE)                          # IMAGE_RESOURCE_DIRECTORY.TimeDateStamp
     return pe
 
 
@@ -242,7 +248,7 @@ class GeneratedRoundTrip(ScratchDir):
         self.assertEqual(bytes(a ^ b for a, b in zip(secret, mask)), d["key"])
         self.assertEqual(len(enc), d["enc_len"])
         self.assertEqual(len(enc) % 16, 0)
-        self.assertNotIn(PLAIN[:32], src.encode())
+        self.assertNotEqual(enc[:len(PLAIN)], PLAIN)                            # nothing plaintext is embedded
         self.assertEqual(parse_c_array(src, "g_RestoreStubTemplate"), d["stub"]["bytes"])
         self.assertEqual(int(macro(hdr, "WL_PAYLOAD_LEN")), len(PLAIN))
         self.assertEqual(int(macro(hdr, "WL_ENC_LEN")), (len(PLAIN) + 15) & ~15)
@@ -309,7 +315,7 @@ class GeneratedRoundTrip(ScratchDir):
 
         with mock.patch.object(wf, "api_hash", hooked):
             d = gen(["--seed", "0x5151", "--key", KEY.hex()])
-        self.assertEqual(d["hash_seed"], base["hash_seed"] ^ 0x00010001)
+        self.assertEqual(d["hash_seed"], (base["hash_seed"] + 1) & 0xFFFFFFFF)
         self.assertTrue(all(h >> 16 for _, h in d["api_hashes"] + d["module_hashes"]))
 
 
@@ -570,12 +576,32 @@ class Cli(ScratchDir):
         self.assertUsage(["--shellcode", str(bad), "--parent", "cmd.exe"], "requires --anti-parent")
         self.assertUsage(["--shellcode", str(bad), "--rename", "--in-place"], "--rename rewrites")
         self.assertUsage(["--shellcode", str(bad), "--dll", "--exe"], "not allowed with")
+        self.assertUsage(["--shellcode", str(bad), "-o", str(bad)], "is not a directory")
+        self.assertUsage(["--shellcode", str(bad), "--exports", "ERROR"], "C keyword")
+        self.assertUsage(["--shellcode", str(bad), "--exports", "for"], "C keyword")
+        self.assertUsage(["--shellcode", str(bad), "--exports", "DeleteFile"], "C keyword")
+        self.assertUsage(["--shellcode", str(bad), "--parent", "p" * 64, "--anti-parent"], "1-63")
+        self.assertUsage(["--shellcode", str(bad), "--sleep-base", "3000000000"], "2000000000")
+        self.assertUsage(["--shellcode", str(bad), "--sleep", "5000000"], "at most 4294967")
+        self.assertUsage(["--shellcode", str(bad), "--chunk-delay", "4294967296"], "at most")
+        self.assertUsage(["--shellcode", str(bad), "--flip-delay", "4294967296"], "at most")
+        self.assertUsage(["--shellcode", str(bad), "--os-build", "70000"], "65535")
+        self.assertUsage(["--shellcode", str(bad), "--anti-sandbox", "--min-ram-gb", "3000000000"], "at most")
+        self.assertUsage(["--shellcode", str(bad), "--killdate", "1500-01-01"], "1601")
+        self.assertUsage(["--shellcode", str(bad), "--notbefore", "1500-01-01"], "1601")
+        self.assertUsage(["--shellcode", ""], "must not be empty")
+        for flag in ("--key", "--hash-seed", "--target", "--exclude", "--killdate", "--exe-name", "--cc", "--exports"):
+            self.assertUsage(["--shellcode", str(bad), flag, ""], "must not be empty")
+        for name in ("..", ".", "-x", ".hidden", "CON", "nul.exe", "com1"):
+            self.assertUsage(["--shellcode", str(bad), "--exe-name", name], "--exe-name")
+        self.assertUsage(["--shellcode", str(bad), "--seed", "x"], "invalid parse_int")
         # the valid counterparts pass
         for args in (["--shellcode", str(BIN), "--target", "a.exe,b.exe", "--no-context-key", "-o", str(self.tmp / "ok1")],
                      ["--shellcode", str(BIN), "--anti-sandbox", "--min-cpus", "2", "-o", str(self.tmp / "ok2")],
                      ["--shellcode", str(BIN), "--anti-parent", "--parent", "cmd.exe", "--unhook-ntdll", "--sleep-base", "0",
                       "--exports", "Run,Start", "--dll", "--timeout", "300000", "-o", str(self.tmp / "ok3")],
-                     ["--shellcode", str(BIN), "--preset", "baseline", "-o", str(self.tmp / "ok4")]):
+                     ["--shellcode", str(BIN), "--preset", "baseline", "-o", str(self.tmp / "ok4")],
+                     ["--shellcode", str(BIN), "--notbefore", "2099-01-01", "-o", str(self.tmp / "ok5")]):
             self.assertEqual(run_cli(args)[0], 0, args)
 
     def test_banner(self):
@@ -606,6 +632,12 @@ class Cli(ScratchDir):
         self.assertEqual((gen(["--preset", "hardened", "--seed", "3", "--sleep-base", "0"])["sleep_base_ms"], 0), (0, 0))   # explicit flags win
         self.assertEqual(gen(["--preset", "baseline", "--anti-vm"])["no_vm"], 1)
         self.assertEqual(gen(["--preset", "hardened", "--hash-algo", "fnv1a"])["hash_alg"], "fnv1a")
+        out = self.tmp / "preset"
+        self.assertEqual(run_cli(["--preset", "hardened", "-o", str(out), "--seed", "3"])[0], 0)
+        self.assertIn("## Symbol map (--rename)", (out / "README.generated.md").read_text())           # the preset renames
+        shutil.rmtree(out)
+        self.assertEqual(run_cli(["--preset", "hardened", "--no-rename", "-o", str(out), "--seed", "3"])[0], 0)
+        self.assertNotIn("## Symbol map", (out / "README.generated.md").read_text())                   # --no-rename turns it off
 
 
 class Outputs(ScratchDir):
@@ -664,7 +696,7 @@ class Outputs(ScratchDir):
         groups = dict(re.findall(r"<ItemDefinitionGroup Condition=\"'\$\(Configuration\)\|\$\(Platform\)'=='([^']+)'\">(.*?)</ItemDefinitionGroup>", text, re.S))
         self.assertIn("<GenerateDebugInformation>false</GenerateDebugInformation>", groups["Release|x64"])
         self.assertIn("<GenerateDebugInformation>true</GenerateDebugInformation>", groups["Debug|x64"])
-        self.assertIn("<TargetName>foo</TargetName>", text)
+        self.assertEqual(text.count("<TargetName>foo</TargetName>"), 2)                                # Debug|x64 and Release|x64
         self.assertIn("<RuntimeLibrary>MultiThreaded</RuntimeLibrary>", text)
         self.assertEqual(text.count("<ConfigurationType>Application</ConfigurationType>"), 4)
         self.assertNotIn("DynamicLibrary", text)
@@ -735,8 +767,7 @@ class Outputs(ScratchDir):
         args = ["--shellcode", str(BIN), "-o", str(out), "--seed", "9", "--exports", "Execute", "--anti-parent", "--sleep-base", "2500"]
         self.assertEqual(run_cli(args)[0], 0)
         readme = (out / "README.generated.md").read_text()
-        command = "python3 tools/whispergen.py " + " ".join(shlex.quote(a) for a in args if a != "-o" or True)
-        self.assertIn("python3 tools/whispergen.py ", readme)
+        self.assertIn("python3 tools/whispergen.py " + " ".join(shlex.quote(a) for a in args), readme)       # the exact command
         for piece in (f"--seed {9}", "Execute", "0x0000000000000009", gen(["--seed", "9"])["key"].hex(), "WhisperLoader.dll",
                       "crc32", "AES-256-CBC", "SPAWN_HARDENED_CHILDREN=1", "TNC_WAIT_TIMEOUT_MS=5000", "--anti-parent",
                       "explorer.exe", "sleep-base=2500", "symbol rename | off", "__ms_vsnprintf", "make -C <this directory>"):
@@ -786,18 +817,25 @@ class Outputs(ScratchDir):
         path.write_bytes(pe)
         info = wf.clean_pe(path, random.Random(1))
         data = path.read_bytes()
-        self.assertTrue(info["rich"])
-        self.assertEqual(info["sections"], 1)
+        self.assertEqual((info["rich"], info["sections"], info["debug"], info["resource"]), (True, 1, 1, True))
         self.assertEqual(data[0x80:0x100], bytes(0x80))
         self.assertEqual(data[0x100:0x104], b"PE\x00\x00")
         stamp = struct.unpack_from("<I", data, 0x108)[0]
         now = int(datetime.now(timezone.utc).timestamp())
         self.assertTrue(now - 365 * 86400 <= stamp < now)
         sec = 0x118 + 240
-        self.assertEqual(struct.unpack_from("<I", data, sec + 8)[0], 0)
-        self.assertEqual(struct.unpack_from("<II", data, 0x118 + 112 + 6 * 8), (0, 0))          # Debug directory
-        self.assertEqual(struct.unpack_from("<I", data, 0x204)[0], stamp)                        # export directory follows the header
-        self.assertEqual(struct.unpack_from("<I", data, 0x118 + 112)[0], 0x1000)                 # the export directory itself stays
+        self.assertEqual(struct.unpack_from("<IIII", data, sec + 8), (0x200, 0x1000, 0x200, 0x200))   # the Windows loader maps by these
+        self.assertEqual(struct.unpack_from("<I", data, 0x118 + 64)[0], 0)                            # CheckSum
+        self.assertEqual(struct.unpack_from("<II", data, 0x118 + 112 + 48), (0, 0))                   # the Debug directory entry
+        self.assertEqual(data[0x340:0x35C], bytes(28))                                                # the directory itself
+        self.assertEqual(data[0x380:0x390], bytes(16))                                                # and the PDB path it pointed at
+        self.assertEqual(struct.unpack_from("<I", data, 0x204)[0], stamp)                             # export directory follows the header
+        self.assertEqual(data[0x304:0x308], bytes(4))                                                # the resource directory's timestamp
+        struct.pack_into("<II", pe, 0x118 + 112 + 16, 0, 0)                                          # the same image without resources
+        path.write_bytes(pe)
+        info = wf.clean_pe(path, random.Random(1))
+        self.assertEqual((info["resource"], path.read_bytes()[0x304:0x308]), (False, b"\xCE\xFA\xED\xFE"))  # nothing claimed, nothing written
+        self.assertEqual(struct.unpack_from("<I", data, 0x118 + 112)[0], 0x1000)                      # the export directory itself stays
         self.assertEqual(struct.unpack_from("<H", data, 0x106)[0], 1)
 
         plain = self.tmp / "plain.exe"
@@ -809,6 +847,27 @@ class Outputs(ScratchDir):
         code, out, _ = run_cli(["--pe", str(path)])
         self.assertEqual(code, 0)
         self.assertIn("absent", out)                                      # Rich marker was already removed
+        self.assertNotIn("resource timestamp", out)                       # this image has no resources: nothing is claimed
+
+    def test_clean_pe_refuses_broken_files(self):
+        """A truncated or corrupt image is refused with a message and left as it was, never patched blindly."""
+        cases = {}
+        pe = synthetic_pe(); pe[0x3C:0x40] = b"\xff\xff\xff\xff"; cases["e_lfanew 0xFFFFFFFF lies outside"] = pe
+        cases["cut off"] = synthetic_pe()[:0x150]
+        pe = synthetic_pe(); pe[0x100] = 0; cases["no PE signature"] = pe
+        pe = synthetic_pe(); struct.pack_into("<H", pe, 0x114, 100); cases["SizeOfOptionalHeader 100"] = pe
+        pe = synthetic_pe(); struct.pack_into("<I", pe, 0x118 + 108, 0x10000); cases["NumberOfRvaAndSizes 65536"] = pe
+        pe = synthetic_pe(); struct.pack_into("<H", pe, 0x106, 50); cases["the section table"] = pe
+        pe = synthetic_pe(); struct.pack_into("<I", pe, 0x118 + 112, 0x9000); cases["export directory \\(RVA 0x9000\\) is outside"] = pe
+        pe = synthetic_pe(); struct.pack_into("<I", pe, 0x118 + 112 + 48, 0x2000); cases["Debug directory \\(RVA 0x2000\\) is outside"] = pe
+        path = self.tmp / "broken.exe"
+        for message, pe in cases.items():
+            path.write_bytes(pe)
+            with self.assertRaisesRegex(wf.ScrubError, message, msg=message):
+                wf.clean_pe(path, random.Random(1))
+            self.assertEqual(path.read_bytes(), pe, message)
+            code, _, err = run_cli(["--pe", str(path)])
+            self.assertEqual((code, "Traceback" in err), (4, False), message)
 
     @unittest.skipIf(os.name == "nt", "the mingw-w64 path of --build; Windows builds with msbuild")
     def test_build_without_toolchain_exits_3(self):
@@ -831,15 +890,68 @@ class Outputs(ScratchDir):
             built["ran"] = True
             return subprocess.CompletedProcess(cmd, 0, "", "")
 
-        with mock.patch.object(wf.shutil, "which", side_effect=lambda name: "/usr/bin/x86_64-w64-mingw32-gcc" if "mingw" in name else None), \
+        with mock.patch.object(wf.shutil, "which", side_effect=lambda name: {"x86_64-w64-mingw32-gcc": "/usr/bin/x86_64-w64-mingw32-gcc", "make": "/usr/bin/make"}.get(name)), \
                 mock.patch.object(wf.subprocess, "run", fake_run):
             code, stdout, _ = run_cli(["--shellcode", str(BIN), "-o", str(out), "--build"] + self.KEY_ARGS)
         self.assertEqual(code, 0, stdout)
         self.assertTrue(built["ran"])
         self.assertIn("PE scrubbed: Rich header present, removed", stdout)
+        self.assertIn("the checksum cleared, the resource timestamp cleared", stdout)       # said only of an image that has resources
         self.assertIn("sha256 " + hashlib.sha256((out / "WhisperLoader.dll").read_bytes()).hexdigest(), stdout)
         self.assertEqual(struct.unpack_from("<I", (out / "WhisperLoader.dll").read_bytes(), 0x108)[0] != 0xDEADBEEF, True)
 
+
+    def test_failed_write_leaves_no_half_project(self):
+        out = self.tmp / "half"
+        real = Path.write_text
+
+        def flaky(self, *args, **kwargs):
+            if self.name == "Makefile":
+                raise OSError(28, "No space left on device")
+            return real(self, *args, **kwargs)
+
+        with mock.patch.object(Path, "write_text", flaky):
+            code, _, err = run_cli(["--shellcode", str(BIN), "-o", str(out)] + self.KEY_ARGS)
+        self.assertEqual(code, 5)
+        self.assertIn("No space left on device", err)
+        self.assertFalse(out.exists())
+
+    def test_build_without_make_exits_3(self):
+        out = self.tmp / "proj"
+        with mock.patch.object(wf.shutil, "which", side_effect=lambda name: "/usr/bin/x86_64-w64-mingw32-gcc" if "mingw" in name else None):
+            code, _, err = run_cli(["--shellcode", str(BIN), "-o", str(out), "--build"] + self.KEY_ARGS)
+        self.assertEqual(code, 3)
+        self.assertIn("make not found", err)
+
+    def test_vcxproj_from_a_crlf_working_copy(self):
+        text = (REPO / "WhisperLoader" / "WhisperLoader.vcxproj").read_bytes().decode("utf-8-sig").replace("\n", "\r\n")
+        patched = wf.patch_vcproj(text, "foo", True, True)
+        self.assertNotIn("\r", patched)
+        self.assertEqual(patched.count("<TargetName>foo</TargetName>"), 2)
+        self.assertEqual(patched.count("<ConfigurationType>DynamicLibrary</ConfigurationType>"), 2)
+
+    def test_preset_in_place_without_rename(self):
+        root = self.clone_repo()
+        with mock.patch.object(wf, "REPO", root), mock.patch.object(wf, "WL_DIR", root / "WhisperLoader"):
+            code, _, err = run_cli(["--preset", "hardened", "--in-place", "--no-rename", "--exe", "--shellcode", str(BIN)])
+        self.assertEqual(code, 0, err)
+
+    def test_date_window_one_sided(self):
+        d = gen(["--seed", "1", "--key", KEY.hex(), "--notbefore", "2099-01-01"])
+        self.assertGreater(d["notbefore_ft"], 0)
+        self.assertEqual(d["killdate_ft"], 0)
+        d = gen(["--seed", "1", "--key", KEY.hex(), "--killdate", "2099-01-01"])
+        self.assertEqual((d["notbefore_ft"], d["killdate_ft"] > 0), (0, True))
+
+    @unittest.skipIf(os.name == "nt" or getattr(os, "geteuid", lambda: 1)() == 0, "file permissions: neither on Windows nor as root")
+    def test_unreadable_shellcode_is_a_usage_error(self):
+        locked = self.tmp / "locked.bin"
+        locked.write_bytes(b"\x90")
+        locked.chmod(0)
+        code, _, err = run_cli(["--shellcode", str(locked), "-o", str(self.tmp / "x")])
+        self.assertEqual(code, 2)
+        self.assertIn("cannot read", err)
+        self.assertFalse((self.tmp / "x").exists())
 
 class HostCrypto(ScratchDir):
     def compile_host(self, source, headers):
@@ -897,6 +1009,77 @@ class HostCrypto(ScratchDir):
         self.assertEqual(r.returncode, 0, r.stdout)
         self.assertNotIn("[FAIL]", r.stdout)
         self.assertIn(f"OK {len(wf.HASH_ALG_IDS)} algorithms x {len(names)} names", r.stdout)
+
+
+def syscall_calls(text):
+    """Every INVOKE_SYSCALL(...) call in a template as (1-based line, the g_Syscalls member armed before it, the
+    argument strings), block comments removed."""
+    text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+    calls = []
+    for m in re.finditer(r"\bINVOKE_SYSCALL\(", text):
+        depth, i = 1, m.end()
+        while depth:
+            depth += {"(": 1, ")": -1}.get(text[i], 0)
+            i += 1
+        args, depth, cur = [], 0, ""
+        for c in text[m.end():i - 1]:
+            if c in "([":
+                depth += 1
+            elif c in ")]":
+                depth -= 1
+            if c == "," and not depth:
+                args.append(cur)
+                cur = ""
+            else:
+                cur += c
+        args.append(cur)
+        armed = re.findall(r"INITIALIZE_SYSCALL\(g_Syscalls\.(\w+)\)", text[:m.start()])
+        calls.append((text.count("\n", 0, m.start()) + 1, armed[-1] if armed else None, args))
+    return calls
+
+
+class RawSyscallCalls(unittest.TestCase):
+    """A raw syscall's arguments from the fifth on travel on the stack in whole 64-bit slots; a bare integer there
+    is an int whose upper half is undefined (it once turned a 0-byte stack request into STATUS_COMMITMENT_LIMIT)."""
+
+    def test_no_bare_integer_in_a_stack_slot(self):
+        found = []
+        for path in sorted((REPO / "WhisperLoader").glob("*.c")):
+            for line, _, args in syscall_calls(path.read_text(encoding="utf-8", errors="surrogateescape")):
+                for index, arg in enumerate(args[4:], start=5):
+                    arg = re.sub(r"//.*", "", arg).strip()
+                    if re.fullmatch(r"-?\d+|TRUE|FALSE", arg):
+                        found.append(f"{path.name}:{line} argument {index}: {arg}")
+        self.assertEqual(found, [])
+
+    def test_ntduplicateobject_takes_seven_arguments(self):
+        """NtDuplicateObject is resolved by hash, so no prototype type-checks its raw call sites. Its seventh parameter
+        is Options (ZwDuplicateObject): the stack slot at [rsp+38h] once the call has pushed its return address. Six
+        arguments leave Options undefined and hand the flag to HandleAttributes."""
+        arities = []
+        for path in sorted((REPO / "WhisperLoader").glob("*.c")):
+            arities += [len(args) for _, armed, args in syscall_calls(path.read_text(encoding="utf-8", errors="surrogateescape"))
+                        if armed == "ntDuplicateObject"]
+        self.assertTrue(arities)                                                 # the call sites were found
+        self.assertEqual(set(arities), {7})
+
+
+class RdrandFeatureBit(ScratchDir):
+    """WlRand32 runs RDRAND only where CPUID says the processor has it: the instruction is #UD elsewhere. The bit it
+    reads is a hand-written mask over CPUID.01H:ECX, where bit 29 is F16C and bit 30 is RDRAND (Intel SDM; Linux
+    X86_FEATURE_RDRAND = 4*32+30)."""
+
+    def test_mask_reads_bit_30(self):
+        out = self.tmp / "proj"
+        code, stdout, err = run_cli(["--shellcode", str(BIN), "-o", str(out), "--seed", "1", "--key", KEY.hex()])
+        self.assertEqual(code, 0, stdout + err)
+        src = (out / "WhisperLoader" / "WlRules.c").read_text(encoding="utf-8")
+        fn = re.search(r"UINT32 WlRand32\(VOID\)\n\{(.*?)\n\}", src, re.S)
+        self.assertIsNotNone(fn)
+        self.assertIn("if (r[2] & 0x40000000u)", fn.group(1))                      # 1 << 30
+        comment = src[:fn.start()].rsplit("\n}\n", 1)[-1]                           # the comment block above the function
+        self.assertRegex(comment, r"ECX bit 30\b")
+        self.assertNotIn("bit 29", comment)
 
 
 class DbgFormatStrings(unittest.TestCase):

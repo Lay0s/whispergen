@@ -13,10 +13,11 @@
 
 void     WlSecureZero(void *p, size_t n);                 // volatile byte loop, cannot be optimised away
 void     WlAesInit(void);                                 // builds S-box / inverse S-box / Rcon at runtime (no tables in the binary); idempotent
-int      WlAes256CbcEncrypt(uint8_t *dst, const uint8_t *src, size_t cb, const uint8_t key[32], const uint8_t iv[16]);   // 0 iff cb == 0 || cb % 16
+int      WlAes256CbcEncrypt(uint8_t *dst, const uint8_t *src, size_t cb, const uint8_t key[32], const uint8_t iv[16]);   // 0 iff cb == 0 || cb % 16; dst may == src
 int      WlAes256CbcDecrypt(uint8_t *dst, const uint8_t *src, size_t cb, const uint8_t key[32], const uint8_t iv[16]);   // dst may == src
 void     WlSha256(uint8_t out[32], const uint8_t *a, size_t na, const uint8_t *b, size_t nb);  // SHA-256 of a || b (b may be NULL)
 uint32_t WlCrc32b(const uint8_t *p, size_t n);            // CRC-32/ISO-HDLC, unseeded
+size_t   WlBaseName16(const uint16_t *src, size_t cchSrc, uint16_t *dst, size_t cchDst);   // UTF-16 file name of a counted, NUL-free path; 0 = none or no room
 // API / name hashing: alg = WL_HASH_CRC32B (1) | WL_HASH_DJB2 (2) | WL_HASH_FNV1A (3) | WL_HASH_JENKINS (4); seed XORed into the result
 enum { WL_HASH_CRC32B = 1, WL_HASH_DJB2 = 2, WL_HASH_FNV1A = 3, WL_HASH_JENKINS = 4 };
 uint32_t WlHashInit(uint32_t alg);

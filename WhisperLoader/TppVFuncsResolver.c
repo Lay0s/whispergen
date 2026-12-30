@@ -13,6 +13,18 @@
 
 #include "Common.h"
 
+//
+// TRUE when pVFuncs lies inside the mapped ntdll image (its headers give its size): anything else is not a
+// pointer to turn into an RVA of ntdll.
+//
+static BOOL WlInsideNtdll(IN HMODULE hNtdllModule, IN PVOID pVFuncs)
+{
+    PIMAGE_NT_HEADERS   pNtHeaders = (PIMAGE_NT_HEADERS)((PBYTE)hNtdllModule + ((PIMAGE_DOS_HEADER)hNtdllModule)->e_lfanew);
+
+    return pVFuncs && (PBYTE)pVFuncs >= (PBYTE)hNtdllModule &&
+           (PBYTE)pVFuncs < (PBYTE)hNtdllModule + pNtHeaders->OptionalHeader.SizeOfImage ? TRUE : FALSE;
+}
+
 // ==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==-==
 // Stub callbacks. None are ever invoked. We only read a field out of the
 // freshly-allocated TP_* struct and immediately release it, so no completion
@@ -80,15 +92,12 @@ DWORD GetTppIopCleanupGroupMemberVFuncsRva(IN HMODULE hNtdllModule)
     OBJECT_ATTRIBUTES   ObjectAttr          = { 0 };
     IO_STATUS_BLOCK     IoStatusBlock       = { 0 };
     LARGE_INTEGER       liTimeout           = { 0 };
-    unsigned int        uRand1              = 0;
-    unsigned int        uRand2              = 0;
-    int                 iAttempts           = 10;
+    UINT32              uRand1              = WlRand32();    // RDRAND where the processor has it, the TSC otherwise
+    UINT32              uRand2              = WlRand32();
 
-    // RDRAND can transiently fail if the entropy source is busy; retry a bounded number of times.
-    while (iAttempts-- > 0 && !(_rdrand32_step(&uRand1) && _rdrand32_step(&uRand2))) { /* spin */ }
-    if (!uRand1 || !uRand2)
+    if (!uRand1 || !uRand2)                                // a zero would only shorten the name
     {
-        DBG("[!] _rdrand32_step Failed To Produce Entropy");
+        DBG("[!] No Entropy For The Pipe Name");
         return 0;
     }
 
@@ -111,13 +120,13 @@ DWORD GetTppIopCleanupGroupMemberVFuncsRva(IN HMODULE hNtdllModule)
                 &IoStatusBlock,
                 (ULONG_PTR)(FILE_SHARE_READ | FILE_SHARE_WRITE),
                 (ULONG_PTR)FILE_CREATE,
-                (ULONG_PTR)0,                                           // CreateOptions — overlapped, no FILE_SYNCHRONOUS_IO_*
+                (ULONG_PTR)0,                                           // CreateOptions - overlapped, no FILE_SYNCHRONOUS_IO_*
                 (ULONG_PTR)FILE_PIPE_BYTE_STREAM_TYPE,
                 (ULONG_PTR)FILE_PIPE_BYTE_STREAM_MODE,
                 (ULONG_PTR)FILE_PIPE_QUEUE_OPERATION,
                 (ULONG_PTR)1,                                           // MaximumInstances
-                (ULONG_PTR)0,                                           // InboundQuota  — system default
-                (ULONG_PTR)0,                                           // OutboundQuota — system default
+                (ULONG_PTR)0,                                           // InboundQuota  - system default
+                (ULONG_PTR)0,                                           // OutboundQuota - system default
                 &liTimeout);
 
     if (!NT_SUCCESS(ntStatus) || !hPipe)
@@ -134,7 +143,7 @@ DWORD GetTppIopCleanupGroupMemberVFuncsRva(IN HMODULE hNtdllModule)
     }
 
     pVFuncs = pTpIo->CleanupGroupMember.VFuncs;
-    if (!pVFuncs || (PBYTE)pVFuncs < (PBYTE)hNtdllModule)
+    if (!WlInsideNtdll(hNtdllModule, pVFuncs))
     {
         DBG("[!] TP_IO VFuncs Pointer Out Of Range");
         goto _END_OF_FUNC;
@@ -189,7 +198,7 @@ DWORD GetTppAlpcpCleanupGroupMemberVFuncsRva(IN HMODULE hNtdllModule)
     }
 
     pVFuncs = pTpAlpc->CleanupGroupMember.VFuncs;
-    if (!pVFuncs || (PBYTE)pVFuncs < (PBYTE)hNtdllModule)
+    if (!WlInsideNtdll(hNtdllModule, pVFuncs))
     {
         DBG("[!] TP_ALPC VFuncs Pointer Out Of Range");
         goto _END_OF_FUNC;
@@ -242,7 +251,7 @@ DWORD GetTppJobpCleanupGroupMemberVFuncsRva(IN HMODULE hNtdllModule)
     }
 
     pVFuncs = pTpJob->CleanupGroupMember.VFuncs;
-    if (!pVFuncs || (PBYTE)pVFuncs < (PBYTE)hNtdllModule)
+    if (!WlInsideNtdll(hNtdllModule, pVFuncs))
     {
         DBG("[!] TP_JOB VFuncs Pointer Out Of Range");
         goto _END_OF_FUNC;
