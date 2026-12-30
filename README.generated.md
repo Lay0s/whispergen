@@ -1,7 +1,7 @@
 # Generated WhisperLoader project
 
 Written by `tools/whispergen.py`: every value below is baked into `WhisperLoader/Generated.h` / `Generated.c`.
-The same command with the same `--seed` reproduces byte-identical files.
+The same command with the same `--seed` reproduces byte-identical files (into an empty directory: remove the old `-o DIR` first).
 
 ```
 python3 tools/whispergen.py --in-place --exe --seed 1 --key 0000000000000000000000000000000000000000000000000000000000000000

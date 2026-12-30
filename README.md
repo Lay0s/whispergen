@@ -45,8 +45,8 @@ from a Visual Studio developer command prompt, where `msbuild` is on the path. O
 **What the quick start uses**
 
 - `examples/calc.bin`: the example payload. `--shellcode` takes any shellcode `.bin` in its place.
-- `--exe`: a console program (`WhisperLoader.exe`) instead of the default DLL. A console window appears whether or not the build logs.
-- `--debug`: the loader logs what it does, to `WhisperLoader.log` next to its own file, to a debugger such as DebugView, and to the console. Without `--debug` none of that is built in: no log file, no console text, nothing for a debugger.
+- `--exe`: a console program (`WhisperLoader.exe`) instead of the default DLL. A console window appears whether or not the build logs, unless `--gui` is given as well.
+- `--debug`: the loader logs what it does, to `WhisperLoader.log` next to its own file, to a debugger such as DebugView, and to the console. Without `--debug` none of that is built in: no log file, no console text, nothing for a debugger. With `--gui` there is no console: the log file and the debugger output remain, the console text does not.
 - `--interactive`: only desktop programs of the signed-in user are chosen as the target, so the Calculator opens on the visible desktop.
 - `--seed 42`: the same build every time. Omit it for a fresh one each run. The build key is derived from the seed too, so the key of a seeded build is no secret: fine for this example, not for a build that must keep its key closed (`--key` sets one of your own).
 
@@ -126,6 +126,7 @@ The two underlying techniques are described in the upstream projects: [WhisperHi
 |---|---|
 | `--shellcode FILE` | Shellcode `.bin` to embed. Omitted: a one-byte `ret` placeholder |
 | `--exe` | Build a console EXE instead of a DLL |
+| `--gui` | EXE only: the program opens no console window when it runs. With `--debug` the log file and the debugger output remain, the console text does not. A shell does not wait for such a program: `cmd` and PowerShell return at once and get no exit code; `start /wait`, a batch file or `Start-Process -Wait` wait and report it. With `--in-place` only the `Makefile` and the command recorded in `README.generated.md` change |
 | `--exports NAMES` | DLL export names, comma-separated. Each one runs the loader once (default `Execute`). Each must be a C identifier that is neither a C keyword nor a `windows.h` macro |
 | `--no-encrypt` | Embed the shellcode as raw bytes instead of AES-256-CBC |
 | `-o DIR` | Output directory (default `dist/<name>`) |
@@ -206,7 +207,7 @@ A flag you pass yourself always wins over the preset. `--anti-vm` is off in both
 python3 tests/test_whispergen.py
 ```
 
-The tests cover the crypto self-test, the generated files (payload round trip, hashes for every algorithm, stub layout), the command line and its error messages, both output formats, symbol renaming and the PE scrub. They also compile the C crypto and hashing code on the host and compare it with the generator; those checks need `gcc` and are skipped when it is missing. One test reads the loader's sources: a raw syscall's arguments from the fifth on travel on the stack in whole 64-bit slots, so none of them may be a bare integer. The example payload is assembled from its source and compared with the committed `.bin`; with the `unicorn` package installed it is emulated as well.
+The tests cover the crypto self-test, the generated files (payload round trip, hashes for every algorithm, stub layout), the command line and its error messages, both output formats, symbol renaming and the PE scrub. They also compile the C crypto and hashing code on the host and compare it with the generator; those checks need `gcc` and are skipped when it is missing. One test builds the EXE with and without `--gui` and reads the subsystem out of the two PE files; it needs the mingw-w64 cross compiler and `make` and is skipped when either is missing, so put the toolchain's `bin` directory on `PATH` to run it (`PATH=<mingw-bin>:$PATH python3 tests/test_whispergen.py`). One test reads the loader's sources: a raw syscall's arguments from the fifth on travel on the stack in whole 64-bit slots, so none of them may be a bare integer. The example payload is assembled from its source and compared with the committed `.bin`; with the `unicorn` package installed it is emulated as well.
 
 ## Windows versions and limitations
 

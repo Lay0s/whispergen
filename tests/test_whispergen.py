@@ -530,7 +530,7 @@ class Cli(ScratchDir):
         self.assertEqual(code, 0, err)
         for group in ("options:", "behaviour:", "heuristic:", "static:"):
             self.assertIn(group, out)
-        for flag in ("--shellcode", "--dll", "--exe", "--exports", "--no-encrypt", "--selftest", "--sleep-base", "--timeout",
+        for flag in ("--shellcode", "--dll", "--exe", "--gui", "--exports", "--no-encrypt", "--selftest", "--sleep-base", "--timeout",
                      "--no-harden", "--anti-vm", "--anti-parent", "--anti-sandbox", "--unhook-ntdll", "--debug", "--rename",
                      "--seed", "--hash-algo", "--preset"):
             self.assertIn(flag, out)
@@ -568,6 +568,7 @@ class Cli(ScratchDir):
         self.assertUsage(["--shellcode", str(bad), "--timeout", "10"], "100..3600000")
         self.assertUsage(["--shellcode", str(bad), "--exe", "--exports", "Run"], "only applies to the DLL")
         self.assertUsage(["--shellcode", str(bad), "--exe", "--autostart"], "only applies to the DLL")
+        self.assertUsage(["--shellcode", str(bad), "--gui"], "only applies to the EXE form")
         self.assertUsage(["--shellcode", str(bad), "--exports", "bad name"], "C identifier")
         self.assertUsage(["--shellcode", str(bad), "--exports", "9lives"], "C identifier")
         self.assertUsage(["--shellcode", str(bad), "--exports", "Run,Run"], "duplicate name")
@@ -700,6 +701,8 @@ class Outputs(ScratchDir):
         self.assertIn("<RuntimeLibrary>MultiThreaded</RuntimeLibrary>", text)
         self.assertEqual(text.count("<ConfigurationType>Application</ConfigurationType>"), 4)
         self.assertNotIn("DynamicLibrary", text)
+        self.assertEqual(text.count("<SubSystem>Console</SubSystem>"), 4)                 # a console program in all four configurations
+        self.assertNotIn("EntryPointSymbol", text)                                        # the CRT's default entry point
         hdr = (proj / "Generated.h").read_text()
         self.assertEqual((macro(hdr, "WL_IS_DLL"), macro(hdr, "WL_ENCRYPT"), macro(hdr, "WL_EXPORT_COUNT")), ("0", "1", "0"))
         self.assertEqual(macro(hdr, "WL_EXPORT_FIRST_STR"), 'L""')
@@ -712,6 +715,28 @@ class Outputs(ScratchDir):
         groups = dict(re.findall(r"<ItemDefinitionGroup Condition=\"'\$\(Configuration\)\|\$\(Platform\)'=='([^']+)'\">(.*?)</ItemDefinitionGroup>", self.read_vcxproj(out2), re.S))
         self.assertIn("<GenerateDebugInformation>true</GenerateDebugInformation>", groups["Release|x64"])
         self.assertEqual(macro((out2 / "WhisperLoader" / "Generated.h").read_text(), "WL_DEBUG"), "1")
+
+    def test_gui_project(self):
+        """--gui is a switch of the link step only: the Makefile's link rule and both x64 groups of the vcxproj carry it,
+        every other file is the one the same build writes without it."""
+        plain, gui = self.tmp / "plain", self.tmp / "gui"
+        base = ["--shellcode", str(BIN), "--exe", "--seed", "1", "--key", KEY.hex()]
+        self.assertEqual(run_cli(base + ["-o", str(plain)])[0], 0)
+        self.assertEqual(run_cli(base + ["--gui", "-o", str(gui)])[0], 0)
+        self.check_makefile(gui, "WhisperLoader.exe", "-municode -mwindows")
+        for name in ("Generated.h", "Generated.c"):
+            self.assertEqual((gui / "WhisperLoader" / name).read_bytes(), (plain / "WhisperLoader" / name).read_bytes(), name)
+        group_re = r"<ItemDefinitionGroup Condition=\"'\$\(Configuration\)\|\$\(Platform\)'=='([^']+)'\">(.*?)</ItemDefinitionGroup>"
+        text = self.read_vcxproj(gui)
+        groups = dict(re.findall(group_re, text, re.S))
+        for cfg in ("Debug|x64", "Release|x64"):
+            self.assertIn("<SubSystem>Windows</SubSystem>\n      <EntryPointSymbol>wmainCRTStartup</EntryPointSymbol>", groups[cfg], cfg)
+            self.assertIn("_CONSOLE;", groups[cfg], cfg)                                # the define stays: it is the linker that decides
+            self.assertNotIn("Console", groups[cfg], cfg)
+        self.assertEqual(text.count("<EntryPointSymbol>"), 2)
+        before = dict(re.findall(group_re, self.read_vcxproj(plain), re.S))
+        for cfg in ("Debug|Win32", "Release|Win32"):
+            self.assertEqual(groups[cfg], before[cfg], cfg)
 
     def test_default_out_is_dist(self):
         cwd = os.getcwd()
@@ -761,6 +786,15 @@ class Outputs(ScratchDir):
         changed = {p for p in before if before[p] != after[p]}
         self.assertEqual(changed, {Path("WhisperLoader/Generated.h"), Path("WhisperLoader/Generated.c")})
         self.assertEqual(macro(after[Path("WhisperLoader/Generated.h")].decode(), "WL_DEBUG"), "0")
+
+    def test_committed_default_is_reproduced(self):
+        """The repository's own default build (README.generated.md's command) is what the tool writes today, byte for byte."""
+        root = self.clone_repo()
+        with mock.patch.object(wf, "REPO", root), mock.patch.object(wf, "WL_DIR", root / "WhisperLoader"):
+            code, _, err = run_cli(["--in-place", "--exe", "--seed", "1", "--key", "00" * 32])
+        self.assertEqual(code, 0, err)
+        for name in ("Makefile", "README.generated.md", "WhisperLoader/Generated.h", "WhisperLoader/Generated.c"):
+            self.assertEqual((root / name).read_bytes().replace(b"\r\n", b"\n"), (REPO / name).read_bytes().replace(b"\r\n", b"\n"), name)
 
     def test_readme_generated(self):
         out = self.tmp / "proj"
@@ -899,6 +933,20 @@ class Outputs(ScratchDir):
         self.assertIn("the checksum cleared, the resource timestamp cleared", stdout)       # said only of an image that has resources
         self.assertIn("sha256 " + hashlib.sha256((out / "WhisperLoader.dll").read_bytes()).hexdigest(), stdout)
         self.assertEqual(struct.unpack_from("<I", (out / "WhisperLoader.dll").read_bytes(), 0x108)[0] != 0xDEADBEEF, True)
+
+    MINGW = shutil.which("x86_64-w64-mingw32-gcc")
+
+    @unittest.skipIf(os.name == "nt", "the mingw-w64 path of --build; Windows builds with msbuild")
+    @unittest.skipUnless(MINGW and shutil.which("make"), "needs the mingw-w64 cross compiler and make: put the mingw-w64 bin directory on PATH")
+    def test_gui_links_the_windows_subsystem(self):
+        """kernel32 gives a new process a console unless its image is a GUI-subsystem one: PE Subsystem 2 with --gui, 3 without."""
+        for gui, subsystem in ((False, 3), (True, 2)):
+            out = self.tmp / f"sub{subsystem}"
+            args = ["--shellcode", str(BIN), "--exe", "--seed", "1", "--key", KEY.hex(), "-o", str(out), "--cc", self.MINGW, "--build"]
+            code, stdout, _ = run_cli(args + (["--gui"] if gui else []))
+            self.assertEqual(code, 0, stdout)
+            data = (out / "WhisperLoader.exe").read_bytes()
+            self.assertEqual(struct.unpack_from("<H", data, struct.unpack_from("<I", data, 0x3C)[0] + 24 + 68)[0], subsystem)   # e_lfanew, then the Subsystem field
 
 
     def test_failed_write_leaves_no_half_project(self):
