@@ -1027,7 +1027,8 @@ static PVOID FindSuitableAddress(IN HANDLE hProcess, IN ULONG uLength, IN ULONG 
 
 //
 // Take back what AllocateVirtualMemory reserved for uLength bytes at pBaseAddress: one MEM_RELEASE per
-// granularity region, each was reserved on its own. The committed pages go with them, plaintext included.
+// granularity region. Each was reserved on its own, except when the kernel placed them: then one reservation
+// covers them all and the first release takes it. The committed pages go with them, plaintext included.
 //
 static VOID FreeVirtualMemory(IN HANDLE hProcess, IN PVOID pBaseAddress, IN ULONG uLength)
 {
@@ -1352,7 +1353,7 @@ static BOOL WriteMemoryViaThreadNameApc(IN HANDLE hProcess, IN HANDLE hThread, I
     // GetThreadDescription writes its heap-allocated name buffer pointer into a caller-supplied PWSTR*, 
     // so we need somewhere inside the target that is a known fixed address we can compute without a prior cross-process write,
     // Also, should never be touched by the OS or the target process itself.
-    // The chosen PEB field (see OPTION 1/2 above) fits these requirements. The PEB base comes from
+    // The chosen PEB field (see OPTION 1/2 in Common.h) fits these requirements. The PEB base comes from
     // NtQueryInformationProcess(ProcessBasicInformation). The APC drops the heap pointer there, we 
     // read it back with NtReadVirtualMemory, then queue the RtlMoveMemory APC that copies from that 
     // heap address to pAllocatedAddress.

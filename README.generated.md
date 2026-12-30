@@ -1,6 +1,6 @@
 # Generated WhisperLoader project
 
-Written by `tools/whispergen.py`: every value below is baked into `WhisperLoader/Generated.h` / `Generated.c`.
+Written by `tools/whispergen.py`: most values below are baked into `WhisperLoader/Generated.h` / `Generated.c`.
 The same command with the same `--seed` reproduces byte-identical files (into an empty directory: remove the old `-o DIR` first); an EXE project generated before the windowless default needs `--console` added to its recorded command.
 
 ```
@@ -9,7 +9,7 @@ python3 tools/whispergen.py --in-place --exe --seed 1 --key 00000000000000000000
 
 | setting | value |
 |---|---|
-| format | exe (WhisperLoader.exe) |
+| format | exe (WhisperLoader.exe), windowless |
 | seed | 0x0000000000000001 |
 | key (hex) | 0000000000000000000000000000000000000000000000000000000000000000 |
 | hash algorithm / seed | crc32 / 0x2265B1F5 |
@@ -20,7 +20,7 @@ python3 tools/whispergen.py --in-place --exe --seed 1 --key 00000000000000000000
 | expected parents | explorer.exe |
 | delays (ms) | sleep=0-0  sleep-base=0  chunk-delay=0-0  flip-delay=0-0 |
 | target / exclude | any / none   context-keyed=0  interactive=0 |
-| floors | uptime>=10min cpus>=2 ram>=4GB disk>=60GB procs>=25 |
+| floors | uptime>=10min cpus>=2 ram>=4GiB disk>=60GiB procs>=25 |
 | randomisation | candidates=on page-order=on chunks=on stub-mutate=on wipe-headers=on |
 | symbol rename | off |
 

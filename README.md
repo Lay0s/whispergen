@@ -11,7 +11,7 @@
 
 `whispergen` builds Windows x64 shellcode loaders. You hand it a shellcode file and choose the loader's properties on the command line; it writes a complete, buildable loader project, a DLL or an EXE, with those choices already built in, so each build can be made to look and behave differently.
 
-The loader started from Maldev Academy's open-source [WhisperLoader](https://github.com/Maldev-Academy/WhisperLoader) and was reworked from there; the thread-pool technique at its core is theirs. See [License and credits](#license-and-credits).
+The loader started from MalDev Academy's open-source [WhisperLoader](https://github.com/Maldev-Academy/WhisperLoader) and was reworked from there; the thread-pool technique at its core is theirs. See [License and credits](#license-and-credits).
 
 **The only shellcode in this repository is the example in `examples/`,** a small payload that opens the Windows Calculator. To embed your own, pass the file with `--shellcode`. A build made without `--shellcode` embeds a one-byte `ret` placeholder that does nothing.
 
@@ -126,8 +126,8 @@ The two underlying techniques are described in the upstream projects: [WhisperHi
 |---|---|
 | `--shellcode FILE` | Shellcode `.bin` to embed. Omitted: a one-byte `ret` placeholder |
 | `--exe` | Build a windowless executable (`wmain`) instead of a DLL: it opens no console window when it runs |
-| `--console` | EXE only: a console program; each of the three role processes opens a console window. Without it (the default) the EXE gets no console: with `--debug` the log file and the debugger output remain, the console text does not. A shell does not wait for such a program: `cmd` and PowerShell return at once and get no exit code; `start /wait`, a batch file or `Start-Process -Wait` wait and report it. With `--in-place` only the `Makefile` and the command recorded in `README.generated.md` change |
-| `--exports NAMES` | DLL export names, comma-separated. Each one runs the loader once (default `Execute`). Each must be a C identifier that is neither a C keyword nor a `windows.h` macro |
+| `--console` | EXE only: a console program; each of the three role processes opens a console window. Without it (the default) the EXE gets no console: with `--debug` the log file and the debugger output remain, the console text does not. A shell does not wait for such a program: `cmd` and PowerShell return at once and get no exit code; `start /wait`, a batch file or `Start-Process -Wait` wait and report it. With `--in-place` only the `Makefile` and the command recorded in `README.generated.md` change; Visual Studio still builds the windowless form |
+| `--exports NAMES` | DLL export names, comma-separated. Each one runs the loader once (default `Execute`). Each must be a C identifier; a short list of C keywords and common `windows.h` macros is refused |
 | `--no-encrypt` | Embed the shellcode as raw bytes instead of AES-256-CBC |
 | `-o DIR` | Output directory (default `dist/<name>`) |
 | `--in-place` | Write into this repository instead of a project copy. The repository's own `.vcxproj` is left as it is, so Visual Studio still builds the EXE form |
@@ -148,7 +148,7 @@ The two underlying techniques are described in the upstream projects: [WhisperHi
 | `--chunk-delay MS[-MS]`, `--flip-delay MS[-MS]` | Extra pauses between chunks, and before the switch to read-execute |
 | `--killdate DATE`, `--notbefore DATE` | Date window in `YYYY-MM-DD`, in UTC days: the loader runs from the start of `--notbefore` until the end of `--killdate`. Each is optional |
 | `--os-build MIN[-MAX]` | Run only on these Windows build numbers |
-| `--timeout MS` | How long to wait for each chunk (default 5000) |
+| `--timeout MS` | How long to wait for each chunk, and how long the Flipper waits for the patch APC to land (default 5000) |
 | `--no-harden` | Start the child processes without the hardened mitigation policy |
 | `--no-addr-random`, `--no-page-order`, `--no-chunk-random` | Switch off the per-build randomness of allocation address, page commit order and chunk sizes |
 | `--autostart` | DLL only: start from `DllMain` when loaded by any host other than `rundll32.exe` |
@@ -178,7 +178,7 @@ The two underlying techniques are described in the upstream projects: [WhisperHi
 
 | | `--preset baseline` | `--preset hardened` |
 |---|---|---|
-| Purpose | Plain reference build | Every option on |
+| Purpose | Plain reference build | Every option on except `--anti-vm` |
 | Payload | Raw bytes | AES-256-CBC |
 | Key, hash seed, hash algorithm | Zero, zero, crc32 | Random |
 | Randomness (stub, addresses, page order, chunks) | Off | On |
@@ -207,7 +207,7 @@ A flag you pass yourself always wins over the preset. `--anti-vm` is off in both
 python3 tests/test_whispergen.py
 ```
 
-The tests cover the crypto self-test, the generated files (payload round trip, hashes for every algorithm, stub layout), the command line and its error messages, both output formats, symbol renaming and the PE scrub. They also compile the C crypto and hashing code on the host and compare it with the generator; those checks need `gcc` and are skipped when it is missing. One test builds the EXE with and without `--console` and reads the subsystem out of the two PE files; it needs the mingw-w64 cross compiler and `make` and is skipped when either is missing, so put the toolchain's `bin` directory on `PATH` to run it (`PATH=<mingw-bin>:$PATH python3 tests/test_whispergen.py`). One test reads the loader's sources: a raw syscall's arguments from the fifth on travel on the stack in whole 64-bit slots, so none of them may be a bare integer. The example payload is assembled from its source and compared with the committed `.bin`; with the `unicorn` package installed it is emulated as well.
+The tests cover the crypto self-test, the generated files (payload round trip, hashes for every algorithm, stub layout), the command line and its error messages, both output formats, symbol renaming and the PE scrub. They also compile the C crypto and hashing code on the host and compare it with the generator; those checks need `gcc` and are skipped when it is missing. One test builds the EXE with and without `--console` and reads the subsystem out of the two PE files; it needs the mingw-w64 cross compiler and `make` and is skipped when either is missing, so put the toolchain's `bin` directory on `PATH` to run it (`PATH=<mingw-bin>:$PATH python3 tests/test_whispergen.py`). Several tests read the loader's sources: a raw syscall's arguments from the fifth on travel on the stack in whole 64-bit slots, so none of them may be a bare integer; `WlRand32` must gate RDRAND on CPUID bit 30; and `DBG()` format strings must stick to standard C conversions, the only ones the mingw runtime prints correctly. The example payload is assembled from its source and compared with the committed `.bin`; with the `unicorn` package installed it is emulated as well.
 
 ## Windows versions and limitations
 
@@ -217,8 +217,8 @@ The tests cover the crypto self-test, the generated files (payload round trip, h
 - The payload's memory is read-execute while it runs. Shellcode that writes into its own code faults; there is no RWX fallback.
 - Every successful run leaves its payload region (one 64 KB block, as a rule) inside the target process. A target that has received the payload once per candidate address has none of them left (18 of the 19 candidates are the same in every build); the kernel then places the region itself, and the log says so.
 - The payload's integrity is checked with a CRC-32, not a message authentication code. That catches a wrong key and random damage, not someone who edits the build.
-- The loader takes the first thread-pool factory and the first I/O completion port handle of the chosen process, as the upstream technique does. A program that owns several thread pools can be skipped, or not react to the trigger.
-- If the target thread stops running queued work while the payload is being placed, the loader gives up after `--timeout` milliseconds. It then releases what it placed, except a region that a still-queued copy could still be written into: that one is left in the target rather than risk a fault there.
+- The loader takes the first usable thread-pool factory and the first I/O completion port handle of the chosen process, as the upstream technique does. A program that owns several thread pools can be skipped, or not react to the trigger.
+- If the target thread stops running queued work while the payload is being placed, the loader gives up after `--timeout` milliseconds. It then releases what it placed, with two exceptions that stay in the target because a still-queued APC refers to them: a region that a queued copy could still be written into, and the event handle a queued `NtSetEvent` APC carries. The handle is not closed because its late delivery would then signal whatever the target has since opened at that handle value.
 - The loader's own file has to sit on a drive letter and within 260 characters, or it cannot start its child processes.
 - A new Windows build can change the internal structures declared in `InternalStructures.h`.
 - 64-bit only.
@@ -229,4 +229,4 @@ Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
 
 The loader in this repository began as WhisperLoader. Added and changed here: the generator, the encryption and hashing code, the environment checks and delays, the read-execute payload memory, the EXE form, and the options a build is configured with.
 
-WhisperLoader and its two underlying projects are by Maldev Academy: [WhisperHijack](https://github.com/Maldev-Academy/WhisperHijack) and [TpDirectCallbackHijack](https://github.com/Maldev-Academy/TpDirectCallbackHijack). The techniques were introduced by hasherezade ([Thread Name-Calling](https://research.checkpoint.com/2024/thread-name-calling-using-thread-name-for-offense/), Check Point Research) and Alon Leviev ([Pool Party](https://www.safebreach.com/blog/process-injection-using-windows-thread-pools/), SafeBreach Labs).
+WhisperLoader and its two underlying projects are by MalDev Academy: [WhisperHijack](https://github.com/Maldev-Academy/WhisperHijack) and [TpDirectCallbackHijack](https://github.com/Maldev-Academy/TpDirectCallbackHijack). The techniques were introduced by hasherezade ([Thread Name-Calling](https://research.checkpoint.com/2024/thread-name-calling-using-thread-name-for-offense/), Check Point Research) and Alon Leviev ([Pool Party](https://www.safebreach.com/blog/process-injection-using-windows-thread-pools/), SafeBreach Labs).

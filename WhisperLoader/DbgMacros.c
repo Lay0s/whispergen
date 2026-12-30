@@ -124,7 +124,7 @@ VOID DbgWrite(LPCSTR pszFile, INT nLine, LPCSTR pszFmt, ...)
     OutputDebugStringA(szBuffer);
 
     // Debug builds also keep a log file, so the Grandparent / Writer / Flipper runs can be read without DebugView,
-    // and echo every line to the console the loader was started from.
+    // and echo every line to the console when the loader has one: --console builds, and --debug DLLs in a console host.
     fputs(szBuffer, stdout);
     fflush(stdout);
     {

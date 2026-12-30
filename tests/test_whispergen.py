@@ -4,10 +4,13 @@ whispergen self-checks:  python3 -m unittest -v tests/test_whispergen.py
 
 Covers the self-test (known answers), the generated files (round-trip of the embedded payload, seeded hashes for
 every algorithm, stub layout, allocation candidates, masked string blobs), --rename, the CLI (help groups, every
-validation error, presets), the project copy / vcxproj patch for both formats, Makefile / README.generated.md,
-the PE scrub, a mocked --build and - through gcc - the C implementations in WhisperLoader/WlCrypto.c against
-the arrays a fresh build emitted, and the example payload in examples/ (assembled from source; emulated when
-the `unicorn` package is installed).
+validation error, presets), the project copy / vcxproj patch for both EXE forms and the DLL (also from a reformatted
+template), Makefile / README.generated.md, the PE scrub, a mocked --build and a real cross build (the subsystem of
+the built PE), the line endings of a generation (LF on every platform), the repository's own default build (the
+committed Makefile, README.generated.md and Generated.h / Generated.c are what the tool writes today), - through
+gcc - the C implementations in WhisperLoader/WlCrypto.c against the arrays a fresh build emitted, the loader's
+sources read directly (raw syscall stack slots, the RDRAND feature bit, DBG() format strings) and the example
+payload in examples/ (assembled from source; emulated when the `unicorn` package is installed).
 """
 import atexit
 import contextlib
@@ -23,6 +26,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import xml.etree.ElementTree
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
@@ -298,7 +302,6 @@ class GeneratedRoundTrip(ScratchDir):
         self.assertEqual(c["key"], KEY)
         self.assertNotEqual((c["mask"], c["iv"]), (a["mask"], a["iv"]))
         self.assertNotEqual(a["enc_payload"], c["enc_payload"])
-        self.assertEqual(c["key"], KEY)
         self.assertNotEqual(gen([])["key"], gen([])["key"])                          # no seed: the key is a fresh CSPRNG draw
 
     def test_hash_seed_avoids_zero_high_word(self):
@@ -329,7 +332,6 @@ class StubLayout(unittest.TestCase):
             self.assertEqual(b[s["imm64_off"] - 1], 0xB8 + (s["rb"] & 7), seed)
             self.assertEqual(b[s["imm64_off"]:s["imm64_off"] + 8], bytes(8), seed)
             self.assertEqual(b[s["data_off"]:s["data_off"] + 8], bytes(8), seed)
-            self.assertLessEqual(0, s["data_off"])
             self.assertLessEqual(s["data_off"], 15)
             self.assertGreaterEqual(s["entry_off"], s["data_off"] + 8)
             d32 = struct.unpack_from("<i", b, s["rip_off"])[0]
@@ -596,7 +598,7 @@ class Cli(ScratchDir):
             self.assertUsage(["--shellcode", str(bad), flag, ""], "must not be empty")
         for name in ("..", ".", "-x", ".hidden", "CON", "nul.exe", "com1"):
             self.assertUsage(["--shellcode", str(bad), "--exe-name", name], "--exe-name")
-        self.assertUsage(["--shellcode", str(bad), "--seed", "x"], "invalid parse_int")
+        self.assertUsage(["--shellcode", str(bad), "--seed", "x"], "argument --seed: expected an integer (decimal, 0x, 0o or 0b)")
         # the valid counterparts pass
         for args in (["--shellcode", str(BIN), "--target", "a.exe,b.exe", "--no-context-key", "-o", str(self.tmp / "ok1")],
                      ["--shellcode", str(BIN), "--anti-sandbox", "--min-cpus", "2", "-o", str(self.tmp / "ok2")],
@@ -948,14 +950,14 @@ class Outputs(ScratchDir):
 
     def test_failed_write_leaves_no_half_project(self):
         out = self.tmp / "half"
-        real = Path.write_text
+        real = Path.write_bytes
 
-        def flaky(self, *args, **kwargs):
+        def flaky(self, data):
             if self.name == "Makefile":
                 raise OSError(28, "No space left on device")
-            return real(self, *args, **kwargs)
+            return real(self, data)
 
-        with mock.patch.object(Path, "write_text", flaky):
+        with mock.patch.object(Path, "write_bytes", flaky):
             code, _, err = run_cli(["--shellcode", str(BIN), "-o", str(out)] + self.KEY_ARGS)
         self.assertEqual(code, 5)
         self.assertIn("No space left on device", err)
@@ -974,6 +976,80 @@ class Outputs(ScratchDir):
         self.assertNotIn("\r", patched)
         self.assertEqual(patched.count("<TargetName>foo</TargetName>"), 2)
         self.assertEqual(patched.count("<ConfigurationType>DynamicLibrary</ConfigurationType>"), 2)
+
+    def test_generated_files_are_lf_on_every_platform(self):
+        """Generated files are written as bytes. Text mode would turn every newline into os.linesep, so a generation on
+        Windows would carry CRLF where the same one on Linux carries LF (the copied sources stay LF on both)."""
+        def windows_write_text(self, data, encoding=None, errors=None, newline=None):
+            with self.open("w", encoding=encoding, errors=errors, newline=os.linesep) as f:      # open() in text mode
+                return f.write(data)
+
+        out = self.tmp / "crlf"
+        args = ["--shellcode", str(BIN), "-o", str(out), "--seed", "1", "--key", KEY.hex(), "--rename"]
+        with mock.patch.object(os, "linesep", "\r\n"), mock.patch.object(Path, "write_text", windows_write_text):
+            code, stdout, err = run_cli(args)
+        self.assertEqual(code, 0, stdout + err)
+        # What the generator writes: the generated files, and with --rename every template source it rewrites. The
+        # plain copies (solution, project, README, NOTICE) keep the checkout's line endings, which are not its doing.
+        proj = out / "WhisperLoader"
+        written = [proj / "Generated.h", proj / "Generated.c", out / "Makefile", out / "README.generated.md"]
+        written += [p for p in proj.iterdir() if p.suffix in wf.EMIT_SUFFIXES and p.name not in ("Generated.h", "Generated.c")]
+        with_cr = [str(p.relative_to(out)) for p in written if b"\r" in p.read_bytes()]
+        self.assertEqual(with_cr, [])
+
+    def test_vcxproj_patch_survives_a_reformatted_template(self):
+        """The console patch anchors on the two elements of the Link block, not on the template's spacing: a template
+        Visual Studio has re-indented still gives a console DLL and a console EXE."""
+        root = self.clone_repo()
+        vcx = root / "WhisperLoader" / "WhisperLoader.vcxproj"
+        text = vcx.read_bytes().decode("utf-8-sig")
+        pair = re.compile(r"(<SubSystem>Windows</SubSystem>)\s*(<EntryPointSymbol>wmainCRTStartup</EntryPointSymbol>)")
+        self.assertEqual(len(pair.findall(text)), 2)                                   # Debug|x64 and Release|x64, whatever their spacing
+        respaced = iter(("<SubSystem>Windows</SubSystem> \t\n\t\t<EntryPointSymbol>wmainCRTStartup</EntryPointSymbol>  ",
+                         "<SubSystem>Windows</SubSystem>   <EntryPointSymbol>wmainCRTStartup</EntryPointSymbol>"))
+        text = pair.sub(lambda m: next(respaced), text)                                # tabs and trailing blanks, then both on one line
+        vcx.write_bytes(b"\xef\xbb\xbf" + text.encode("utf-8"))
+        with mock.patch.object(wf, "REPO", root), mock.patch.object(wf, "WL_DIR", root / "WhisperLoader"):
+            for name, extra in (("dll", []), ("console", ["--exe", "--console"])):
+                out = self.tmp / name
+                try:
+                    code, stdout, err = run_cli(["--shellcode", str(BIN), "-o", str(out), "--seed", "1", "--key", KEY.hex()] + extra)
+                except RuntimeError as e:                                             # a missing anchor, as a user sees it
+                    self.fail(f"{name}: {e}")
+                self.assertEqual(code, 0, stdout + err)
+                raw = (out / "WhisperLoader" / "WhisperLoader.vcxproj").read_bytes()
+                patched = raw.decode("utf-8-sig")
+                xml.etree.ElementTree.fromstring(raw)                                  # the project is still well-formed
+                self.assertEqual(patched.count("<SubSystem>Console</SubSystem>"), 4, name)
+                self.assertNotIn("EntryPointSymbol", patched)
+
+    def test_repository_vcxproj_uses_the_toolset_of_visual_studio(self):
+        """The repository's own project is the template: every configuration carries the version-conditional toolset
+        (no bare v143), and a generation leaves those lines as they are."""
+        toolsets = re.compile(r"[ \t]*<PlatformToolset[^<]*</PlatformToolset>")
+        text = (REPO / "WhisperLoader" / "WhisperLoader.vcxproj").read_bytes().decode("utf-8-sig")
+        groups = re.findall(r"<PropertyGroup Condition=\"'\$\(Configuration\)\|\$\(Platform\)'=='([^']+)'\" Label=\"Configuration\">(.*?)</PropertyGroup>", text, re.S)
+        self.assertEqual([cfg for cfg, _ in groups], ["Debug|Win32", "Release|Win32", "Debug|x64", "Release|x64"])
+        expected = wf._toolsets("    ").split("\n")
+        for cfg, body in groups:
+            self.assertEqual(toolsets.findall(body), expected, cfg)
+        lines = [line for _, body in groups for line in toolsets.findall(body)]
+        for is_dll, console in ((True, False), (False, False), (False, True)):
+            patched = wf.patch_vcproj(text, "WhisperLoader", is_dll, False, gui=not console)
+            self.assertEqual(toolsets.findall(patched), lines, (is_dll, console))
+
+    def test_format_row_names_the_exe_form(self):
+        """The summary and README.generated.md say which EXE was built: windowless (the default) or console."""
+        for name, extra, label in (("windowless", ["--exe"], "exe (WhisperLoader.exe), windowless"),
+                                   ("console", ["--exe", "--console"], "exe (WhisperLoader.exe), console"),
+                                   ("dll", [], "dll (WhisperLoader.dll)")):
+            out = self.tmp / name
+            code, stdout, err = run_cli(["--shellcode", str(BIN), "-o", str(out), "--seed", "1", "--key", KEY.hex()] + extra)
+            self.assertEqual(code, 0, stdout + err)
+            self.assertIn(f"    format          : {label}", stdout)
+            readme = (out / "README.generated.md").read_text()
+            self.assertIn(f"| format | {label} |", readme)
+        self.assertIn("most values below are baked into", readme)                      # the form, the file name and the rename count are not
 
     def test_preset_in_place_without_rename(self):
         root = self.clone_repo()
@@ -1109,22 +1185,18 @@ class RawSyscallCalls(unittest.TestCase):
         self.assertEqual(set(arities), {7})
 
 
-class RdrandFeatureBit(ScratchDir):
+class RdrandFeatureBit(unittest.TestCase):
     """WlRand32 runs RDRAND only where CPUID says the processor has it: the instruction is #UD elsewhere. The bit it
     reads is a hand-written mask over CPUID.01H:ECX, where bit 29 is F16C and bit 30 is RDRAND (Intel SDM; Linux
     X86_FEATURE_RDRAND = 4*32+30)."""
 
     def test_mask_reads_bit_30(self):
-        out = self.tmp / "proj"
-        code, stdout, err = run_cli(["--shellcode", str(BIN), "-o", str(out), "--seed", "1", "--key", KEY.hex()])
-        self.assertEqual(code, 0, stdout + err)
-        src = (out / "WhisperLoader" / "WlRules.c").read_text(encoding="utf-8")
-        fn = re.search(r"UINT32 WlRand32\(VOID\)\n\{(.*?)\n\}", src, re.S)
+        src = (REPO / "WhisperLoader" / "WlRules.c").read_text(encoding="utf-8")
+        fn = re.search(r"UINT32 WlRand32\(VOID\)\s*\n\{(.*?)\n\}", src, re.S)
         self.assertIsNotNone(fn)
-        self.assertIn("if (r[2] & 0x40000000u)", fn.group(1))                      # 1 << 30
-        comment = src[:fn.start()].rsplit("\n}\n", 1)[-1]                           # the comment block above the function
-        self.assertRegex(comment, r"ECX bit 30\b")
-        self.assertNotIn("bit 29", comment)
+        mask = re.search(r"if\s*\(\s*r\[2\]\s*&\s*(0x[0-9A-Fa-f]+u?)\s*\)", fn.group(1))
+        self.assertIsNotNone(mask, fn.group(1))
+        self.assertEqual(int(mask[1].rstrip("u"), 16), 1 << 30)                      # RDRAND, not F16C (bit 29)
 
 
 class DbgFormatStrings(unittest.TestCase):

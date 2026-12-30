@@ -1,3 +1,12 @@
+whispergen (https://github.com/Lay0s/whispergen)
+
+This repository is a derivative work of MalDev Academy's WhisperLoader, maintained by lay0s.
+It has no RWX region-reuse optimization and embeds no shellcode. The upstream notice follows unchanged.
+
+================================================================================
+Upstream notice: WhisperLoader
+================================================================================
+
 WhisperLoader
 Copyright 2026 MalDev Academy (@NUL0x4C | @mrd0x)
 https://maldevacademy.com

@@ -61,7 +61,7 @@
 
 // Build switches (the template's former compile-time configuration)
 #define SPAWN_HARDENED_CHILDREN 1            /* 1: children get the hardened mitigation policy (--no-harden: 0) */
-#define TNC_WAIT_TIMEOUT_MS     5000            /* --timeout: ceiling per TNC chunk (ms) */
+#define TNC_WAIT_TIMEOUT_MS     5000            /* --timeout: ceiling per TNC chunk, and the Flipper's wait for the patch APC (ms) */
 #define WL_AUTOSTART            0            /* 1: DllMain starts the pipeline without an export call (DLL only) */
 
 // Payload

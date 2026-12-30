@@ -11,8 +11,6 @@ x86/
 *.userosscache
 *.sln.docstates
 .vs/
-dist/
-__pycache__/
 
 
 *.pdb
