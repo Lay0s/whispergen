@@ -16,7 +16,7 @@ TARGET  := WhisperLoader.exe
 all: $(TARGET)
 
 $(TARGET): $(OBJS)
-	$(CC) -municode -o $@ $^ $(LDFLAGS)
+	$(CC) -municode -mwindows -o $@ $^ $(LDFLAGS)
 
 build/%.o: $(SRC)/%.c | build
 	$(CC) $(CFLAGS) -c $< -o $@

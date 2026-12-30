@@ -530,10 +530,11 @@ class Cli(ScratchDir):
         self.assertEqual(code, 0, err)
         for group in ("options:", "behaviour:", "heuristic:", "static:"):
             self.assertIn(group, out)
-        for flag in ("--shellcode", "--dll", "--exe", "--gui", "--exports", "--no-encrypt", "--selftest", "--sleep-base", "--timeout",
+        for flag in ("--shellcode", "--dll", "--exe", "--console", "--exports", "--no-encrypt", "--selftest", "--sleep-base", "--timeout",
                      "--no-harden", "--anti-vm", "--anti-parent", "--anti-sandbox", "--unhook-ntdll", "--debug", "--rename",
                      "--seed", "--hash-algo", "--preset"):
             self.assertIn(flag, out)
+        self.assertNotIn("--gui", out)                                     # the windowless form is the default; --console is the opt-out
         self.assertIn("{crc32,djb2,fnv1a,jenkins,random}", out)
         self.assertNotIn("\x1b[", out)                                     # not a TTY: one-line fallback
         self.assertIn(f"whispergen {wf.__version__}", out)
@@ -568,7 +569,7 @@ class Cli(ScratchDir):
         self.assertUsage(["--shellcode", str(bad), "--timeout", "10"], "100..3600000")
         self.assertUsage(["--shellcode", str(bad), "--exe", "--exports", "Run"], "only applies to the DLL")
         self.assertUsage(["--shellcode", str(bad), "--exe", "--autostart"], "only applies to the DLL")
-        self.assertUsage(["--shellcode", str(bad), "--gui"], "only applies to the EXE form")
+        self.assertUsage(["--shellcode", str(bad), "--console"], "--console only applies to the EXE form (pass --exe)")
         self.assertUsage(["--shellcode", str(bad), "--exports", "bad name"], "C identifier")
         self.assertUsage(["--shellcode", str(bad), "--exports", "9lives"], "C identifier")
         self.assertUsage(["--shellcode", str(bad), "--exports", "Run,Run"], "duplicate name")
@@ -701,14 +702,17 @@ class Outputs(ScratchDir):
         self.assertIn("<RuntimeLibrary>MultiThreaded</RuntimeLibrary>", text)
         self.assertEqual(text.count("<ConfigurationType>Application</ConfigurationType>"), 4)
         self.assertNotIn("DynamicLibrary", text)
-        self.assertEqual(text.count("<SubSystem>Console</SubSystem>"), 4)                 # a console program in all four configurations
-        self.assertNotIn("EntryPointSymbol", text)                                        # the CRT's default entry point
+        self.assertEqual(text.count("<SubSystem>Console</SubSystem>"), 2)                 # the Win32 configurations are left as they are
+        self.assertEqual(text.count("<SubSystem>Windows</SubSystem>"), 2)
+        for cfg in ("Debug|x64", "Release|x64"):
+            self.assertIn("<SubSystem>Windows</SubSystem>\n      <EntryPointSymbol>wmainCRTStartup</EntryPointSymbol>", groups[cfg], cfg)   # a windowless program in both x64 configurations
+        self.assertEqual(text.count("<EntryPointSymbol>"), 2)
         hdr = (proj / "Generated.h").read_text()
         self.assertEqual((macro(hdr, "WL_IS_DLL"), macro(hdr, "WL_ENCRYPT"), macro(hdr, "WL_EXPORT_COUNT")), ("0", "1", "0"))
         self.assertEqual(macro(hdr, "WL_EXPORT_FIRST_STR"), 'L""')
         self.assertIn(str(proj), stdout)
         self.assertIn(str(out / "x64" / "Release" / "foo.exe"), stdout)      # msbuild puts it next to the solution
-        self.check_makefile(out, "foo.exe", "-municode")
+        self.check_makefile(out, "foo.exe", "-municode -mwindows")
 
         out2 = self.tmp / "dbg"
         self.assertEqual(run_cli(["--shellcode", str(BIN), "-o", str(out2), "--exe", "--debug"] + self.KEY_ARGS)[0], 0)
@@ -716,27 +720,19 @@ class Outputs(ScratchDir):
         self.assertIn("<GenerateDebugInformation>true</GenerateDebugInformation>", groups["Release|x64"])
         self.assertEqual(macro((out2 / "WhisperLoader" / "Generated.h").read_text(), "WL_DEBUG"), "1")
 
-    def test_gui_project(self):
-        """--gui is a switch of the link step only: the Makefile's link rule and both x64 groups of the vcxproj carry it,
-        every other file is the one the same build writes without it."""
-        plain, gui = self.tmp / "plain", self.tmp / "gui"
+    def test_console_project(self):
+        """--console is a switch of the link step only: the Makefile's link rule and the subsystem of all four vcxproj
+        configurations carry it, every other file is the one the same build writes without it (the windowless default)."""
+        windowless, console = self.tmp / "windowless", self.tmp / "console"
         base = ["--shellcode", str(BIN), "--exe", "--seed", "1", "--key", KEY.hex()]
-        self.assertEqual(run_cli(base + ["-o", str(plain)])[0], 0)
-        self.assertEqual(run_cli(base + ["--gui", "-o", str(gui)])[0], 0)
-        self.check_makefile(gui, "WhisperLoader.exe", "-municode -mwindows")
+        self.assertEqual(run_cli(base + ["-o", str(windowless)])[0], 0)
+        self.assertEqual(run_cli(base + ["--console", "-o", str(console)])[0], 0)
+        self.check_makefile(console, "WhisperLoader.exe", "-municode")
         for name in ("Generated.h", "Generated.c"):
-            self.assertEqual((gui / "WhisperLoader" / name).read_bytes(), (plain / "WhisperLoader" / name).read_bytes(), name)
-        group_re = r"<ItemDefinitionGroup Condition=\"'\$\(Configuration\)\|\$\(Platform\)'=='([^']+)'\">(.*?)</ItemDefinitionGroup>"
-        text = self.read_vcxproj(gui)
-        groups = dict(re.findall(group_re, text, re.S))
-        for cfg in ("Debug|x64", "Release|x64"):
-            self.assertIn("<SubSystem>Windows</SubSystem>\n      <EntryPointSymbol>wmainCRTStartup</EntryPointSymbol>", groups[cfg], cfg)
-            self.assertIn("_CONSOLE;", groups[cfg], cfg)                                # the define stays: it is the linker that decides
-            self.assertNotIn("Console", groups[cfg], cfg)
-        self.assertEqual(text.count("<EntryPointSymbol>"), 2)
-        before = dict(re.findall(group_re, self.read_vcxproj(plain), re.S))
-        for cfg in ("Debug|Win32", "Release|Win32"):
-            self.assertEqual(groups[cfg], before[cfg], cfg)
+            self.assertEqual((console / "WhisperLoader" / name).read_bytes(), (windowless / "WhisperLoader" / name).read_bytes(), name)
+        text = self.read_vcxproj(console)
+        self.assertEqual(text.count("<SubSystem>Console</SubSystem>"), 4)                 # a console program in all four configurations
+        self.assertNotIn("EntryPointSymbol", text)                                        # the CRT's default entry point
 
     def test_default_out_is_dist(self):
         cwd = os.getcwd()
@@ -760,6 +756,7 @@ class Outputs(ScratchDir):
         self.assertIn("<TargetName>bar</TargetName>", text)
         self.assertEqual(text.count("<ConfigurationType>DynamicLibrary</ConfigurationType>"), 2)
         self.assertEqual(text.count("<ConfigurationType>Application</ConfigurationType>"), 2)
+        self.assertNotIn("EntryPointSymbol", text)                                   # the template's x64 groups are windowless: a DLL enters through DllMainCRTStartup
         types = dict(re.findall(r"<PropertyGroup Condition=\"'\$\(Configuration\)\|\$\(Platform\)'=='([^']+)'\" Label=\"Configuration\">\s*(?:<TargetName>[^<]*</TargetName>\s*)?<ConfigurationType>(\w+)</ConfigurationType>", text))
         self.assertEqual(types, {"Debug|Win32": "Application", "Release|Win32": "Application", "Debug|x64": "DynamicLibrary", "Release|x64": "DynamicLibrary"})
         self.check_makefile(out, "bar.dll", "-shared")
@@ -938,12 +935,12 @@ class Outputs(ScratchDir):
 
     @unittest.skipIf(os.name == "nt", "the mingw-w64 path of --build; Windows builds with msbuild")
     @unittest.skipUnless(MINGW and shutil.which("make"), "needs the mingw-w64 cross compiler and make: put the mingw-w64 bin directory on PATH")
-    def test_gui_links_the_windows_subsystem(self):
-        """kernel32 gives a new process a console unless its image is a GUI-subsystem one: PE Subsystem 2 with --gui, 3 without."""
-        for gui, subsystem in ((False, 3), (True, 2)):
+    def test_console_links_the_console_subsystem(self):
+        """kernel32 gives a new process a console unless its image is a GUI-subsystem one: PE Subsystem 2 for the EXE form, 3 with --console."""
+        for extra, subsystem in (([], 2), (["--console"], 3)):
             out = self.tmp / f"sub{subsystem}"
             args = ["--shellcode", str(BIN), "--exe", "--seed", "1", "--key", KEY.hex(), "-o", str(out), "--cc", self.MINGW, "--build"]
-            code, stdout, _ = run_cli(args + (["--gui"] if gui else []))
+            code, stdout, _ = run_cli(args + extra)
             self.assertEqual(code, 0, stdout)
             data = (out / "WhisperLoader.exe").read_bytes()
             self.assertEqual(struct.unpack_from("<H", data, struct.unpack_from("<I", data, 0x3C)[0] + 24 + 68)[0], subsystem)   # e_lfanew, then the Subsystem field
